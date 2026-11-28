@@ -21,8 +21,8 @@ Wi-Fi 6 AX201. LiveKit runs on the Mac. TwinCursor is pre-release, so expect the
 | Voice mouth to ear, built-in mic and speakers | About 180–190 ms, [stage by stage](#where-the-time-goes) |
 | Echo removed, a MacBook's own speakers and mic | 46–53 dB once the canceller has settled |
 
-**Round trip** is the remote-control loop: the viewer sends a tick, the sharer stamps it into the
-next frame, and that frame comes back and is decoded. It runs on the viewer's clock, so it's valid
+**Round trip** is the remote-control loop: the viewer sends a tick, the sharer tags the next
+frame with it, and that frame comes back and is decoded. It runs on the viewer's clock, so it's valid
 between machines. It leaves out the app's own redraw and part of the capture delay, so **it isn't
 glass-to-glass latency yet**. Results here are headless, so they stop at decode. A window adds about
 9–11 ms with today's CPU renderer, which is the largest single cost we control.
@@ -554,7 +554,15 @@ Measuring this is easy to get wrong, so these are worth knowing before you compa
   (`crates/media/src/marker.rs`). On a Mac that covers the front app's name and first menus, so a
   real-screen snapshot looks like it lost part of the menu bar. That is the marker, not capture
   or the codec: the sharer's own snapshot already has it, and ScreenCaptureKit delivers the menu
-  bar intact. `share --no-markers` turns it off, along with RTT and snapshots.
+  bar intact. `share --no-markers` turns it off, along with snapshots; the round trip is still
+  measured, from the tick in each frame's metadata. Calls started from the app never paint it.
+- **Two machines' clocks aren't one clock.** A one-way figure taken from the sharer's capture time
+  and the viewer's display time is only right when both clocks agree. In a call between a Mac and a
+  Windows laptop whose clocks were about 1.1 s apart, the figure stopped at 57 samples early in
+  the call: with the viewer's clock behind, every later sample came out negative and was dropped.
+  The log printed that whole-run summary (113 ms typical, 513 ms worst) every 10 s as if it were
+  current. One-way figures between machines are now corrected by the offset found from ping
+  echoes and shown with its error bound, and every figure covers only the window it names.
 - **A test source needs a sound card's priority.** The synthetic voice first ran on an ordinary
   thread, and macOS sometimes woke it up to 98 ms late under normal desktop load, even at the
   user-interactive QoS class. The receiver took that for network jitter and grew its buffer to
@@ -576,6 +584,14 @@ cargo build --release -p twincursor-media-spike
 DURATION=30 bench/run-matrix.sh q-h264-1080 q-vp8-1080 q-h264-1440 q-vp8-1440 input-h264
 DURATION=30 bench/run-matrix.sh q-h264-2160 q-h265-2160 q-h265-1440   # 4K, and HEVC
 DURATION=60 bench/run-matrix.sh av-off av-on av-mic   # the screen without voice, with it, with the mic
+```
+
+The delay figures in a call started the way the app starts one (no marker in the picture), and
+that they never outlive their window:
+
+```bash
+cargo build --release -p twincursor-engine-cli
+bench/latency-e2e.sh
 ```
 
 Voice through the speakers into a mic plays tones out loud for 30 s, so turn the volume up and
