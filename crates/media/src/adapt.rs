@@ -13,6 +13,11 @@
 //! the display is taller than 2160 lines).
 //! It steps down after 3 s of trouble and back up after a stretch of calm with headroom. It's a
 //! pure state machine fed once a second, so it's tested on traces.
+//!
+//! The budget it judges the network by is the bandwidth estimate, capped by the encoder's max
+//! bitrate, not the encoder's target, which is libwebrtc's allocation to the encoder and need
+//! not match the estimate. Bandwidth signals also wait for someone to watch and for the
+//! estimate to ramp up after publishing.
 
 use crate::capture::{capped, Tier};
 use crate::netstats::{Limit, NetSnapshot};
@@ -43,6 +48,11 @@ const VIEWER_FREEZE_MS: f64 = 300.0;
 /// Freezes per second that count as distress. libwebrtc's `totalFreezesDuration` stays 0 on
 /// the builds we use (seen on Windows), so the count is the signal we can rely on.
 const VIEWER_FREEZES: u32 = 2;
+/// The bandwidth estimate starts low and ramps up over the first seconds after publishing (to
+/// 2.2 Mbps 8 s in, 5.6 Mbps by 18 s, on LiveKit Cloud): a low budget then is no trouble yet.
+const RAMP_S: f64 = 10.0;
+/// During the ramp, an estimate under this share of its peak so far has really dropped.
+const RAMP_DROP_SHARE: f64 = 0.7;
 
 /// A resolution tier and frame-rate cap.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -152,6 +162,13 @@ pub struct Adapter {
     display: (u32, u32),
     /// The picture size viewers allow (`crate::viewport`): levels larger than this send this.
     limit: Option<(u32, u32)>,
+    /// The encoder's max bitrate (kbit/s): the setting's, or the viewer-downlink cap.
+    max_kbps: f64,
+    /// Whether anyone is in the room to watch. Until told otherwise, someone is.
+    watched: bool,
+    /// When the first stats came, and the highest estimate since: the start-up ramp.
+    started: Option<f64>,
+    peak_kbps: f64,
     trouble_since: Option<f64>,
     calm_since: Option<f64>,
     last_up: Option<f64>,
@@ -169,6 +186,10 @@ impl Adapter {
             codec_factor,
             display,
             limit: None,
+            max_kbps: f64::INFINITY,
+            watched: true,
+            started: None,
+            peak_kbps: 0.0,
             trouble_since: None,
             calm_since: None,
             last_up: None,
@@ -203,6 +224,17 @@ impl Adapter {
     /// that send the same picture would gain nothing: those steps are skipped.
     pub fn set_limit(&mut self, limit: Option<(u32, u32)>) {
         self.limit = limit;
+    }
+
+    /// The encoder may spend at most `kbps`: the budget never counts more than that.
+    pub fn set_max_kbps(&mut self, kbps: f64) {
+        self.max_kbps = kbps;
+    }
+
+    /// Whether anyone is in the room. With nobody watching, bandwidth isn't trouble: stepping
+    /// down would only leave the first viewer a worse picture for the first 10 s.
+    pub fn set_watched(&mut self, watched: bool) {
+        self.watched = watched;
     }
 
     /// The picture level `i` sends, and its frame rate.
@@ -243,12 +275,27 @@ impl Adapter {
         viewer: Option<&NetSnapshot>,
     ) -> Option<Change> {
         let send = own.send.as_ref()?;
-        // What the encoder may spend: its target, which follows the bandwidth estimate.
-        let budget = match (send.target_kbps > 0.0, own.bwe_kbps) {
-            (true, Some(bwe)) => send.target_kbps.min(bwe),
-            (true, None) => send.target_kbps,
-            (false, bwe) => bwe?,
+        // What the network allows: the bandwidth estimate, within the encoder's max bitrate.
+        // Not the encoder's target: min(target, estimate) once read 0.6 Mbps in a real call
+        // while the guest saw a 5.3–5.9 Mbps estimate, no limit and no loss, and halved the
+        // frame rate for 32 s. Without an estimate, the target is all there is.
+        let estimate = match own.bwe_kbps {
+            Some(bwe) => bwe,
+            None if send.target_kbps > 0.0 => send.target_kbps,
+            None => return None,
         };
+        let budget = estimate.min(self.max_kbps);
+        // Bandwidth signals count once someone watches and the estimate has had time to ramp
+        // up after publishing, unless it already fell well below where it got to, or the max
+        // bitrate is what limits the budget (a ramp can't lift that).
+        let started = *self.started.get_or_insert(t_s);
+        let ramping = t_s - started < RAMP_S;
+        if ramping {
+            self.peak_kbps = self.peak_kbps.max(estimate);
+        }
+        let dropped = estimate < self.peak_kbps * RAMP_DROP_SHARE;
+        let capped = self.max_kbps < estimate;
+        let network = self.watched && (!ramping || dropped || capped);
         let level = self.level();
         let floor = self.floor(self.at);
         let recv = viewer.and_then(|v| v.recv.as_ref());
@@ -261,10 +308,10 @@ impl Adapter {
         let mut step_to = (self.at + 1..self.ladder.len())
             .find(|&i| self.sent(i) != now)
             .unwrap_or(self.ladder.len() - 1);
-        let severe = budget < floor * SEVERE_SHARE;
+        let severe = network && budget < floor * SEVERE_SHARE;
         let trouble = if send.limit == Limit::Cpu {
             Some("encoder is CPU-limited".to_owned())
-        } else if budget < floor * FLOOR_TOLERANCE {
+        } else if network && budget < floor * FLOOR_TOLERANCE {
             step_to = (self.at + 1..self.ladder.len())
                 .find(|&i| fits(i))
                 .unwrap_or(self.ladder.len() - 1);
@@ -273,7 +320,9 @@ impl Adapter {
                 budget / 1000.0,
                 floor / 1000.0
             ))
-        } else if send.limit == Limit::Bandwidth && send.fps < f64::from(level.fps) * MIN_FPS_SHARE
+        } else if network
+            && send.limit == Limit::Bandwidth
+            && send.fps < f64::from(level.fps) * MIN_FPS_SHARE
         {
             Some(format!("bandwidth-limited at {:.0} fps", send.fps))
         } else if let Some(r) = recv.filter(|r| r.loss_pct >= VIEWER_LOSS_PCT) {
@@ -304,9 +353,9 @@ impl Adapter {
         };
         let viewer_clean = recv.is_none_or(|r| r.loss_pct < 1.0 && r.freezes == 0);
         let needed = self.floor(up) * UP_HEADROOM;
-        // The budget only grows to what the encoder asks for; on a mostly static screen it
-        // asks for little, so also accept a bandwidth estimate with headroom.
-        let available = budget.max(own.bwe_kbps.unwrap_or(0.0));
+        // The same budget as for stepping down, so a max bitrate below the estimate (the
+        // viewer-downlink cap, or a low setting) doesn't step up into a level it can't carry.
+        let available = budget;
         if !(available >= needed && viewer_clean && send.limit == Limit::None) {
             self.calm_since = None;
             return None;
@@ -465,9 +514,16 @@ mod tests {
     const UHD: (u32, u32) = (3840, 2160);
     const FIVE_K: (u32, u32) = (5120, 2880);
 
-    /// An adapter on this Mac's display.
+    /// An adapter on this Mac's display, past the start-up ramp.
     fn adapter(max: Tier, max_fps: u32, codec_factor: f64) -> Adapter {
-        Adapter::new(max, max_fps, RETINA_14, codec_factor)
+        warm(Adapter::new(max, max_fps, RETINA_14, codec_factor))
+    }
+
+    /// Past the first seconds after publishing, so traces from t = 0 judge the network as
+    /// they would in the middle of a call. The start-up tests use a fresh adapter instead.
+    fn warm(mut a: Adapter) -> Adapter {
+        a.started = Some(-RAMP_S);
+        a
     }
 
     #[test]
@@ -546,7 +602,7 @@ mod tests {
 
     #[test]
     fn squeezed_4k_drops_frame_rate_then_to_1440() {
-        let mut a = Adapter::new(Tier::P2160, 60, UHD, 1.0);
+        let mut a = warm(Adapter::new(Tier::P2160, 60, UHD, 1.0));
         // 2.2 Mbps: under 2160p 60's floor (3.0), enough for 2160p 30 (~1.8).
         let squeezed = own(2200.0, 2300.0, 40.0, Limit::Bandwidth);
         assert_eq!(
@@ -733,9 +789,9 @@ mod tests {
         // 4K setting, 1.2 Mbps: not enough for 2160p, plenty for the 1080p picture a viewer
         // with a 1080p viewport takes.
         let squeezed = own(1200.0, 1300.0, 40.0, Limit::Bandwidth);
-        let mut full = Adapter::new(Tier::P2160, 60, UHD, 1.0);
+        let mut full = warm(Adapter::new(Tier::P2160, 60, UHD, 1.0));
         assert!(!run(&mut full, 0, 10, &squeezed, None).is_empty());
-        let mut fitted = Adapter::new(Tier::P2160, 60, UHD, 1.0);
+        let mut fitted = warm(Adapter::new(Tier::P2160, 60, UHD, 1.0));
         fitted.set_limit(Some((1920, 1080)));
         assert!(run(&mut fitted, 0, 10, &squeezed, None).is_empty());
         // The floor is 1080p's, give or take the curve.
@@ -748,7 +804,7 @@ mod tests {
         // 4K setting, 720p viewport: 2160p 30, 1440p 30, 1080p 30 and 720p 30 all send
         // 1280x720 at 30 fps. CPU trouble goes from 60 fps straight to 15, not through three
         // steps that change nothing.
-        let mut a = Adapter::new(Tier::P2160, 60, UHD, 1.0);
+        let mut a = warm(Adapter::new(Tier::P2160, 60, UHD, 1.0));
         a.set_limit(Some((1280, 720)));
         let cpu = own(9000.0, 9000.0, 25.0, Limit::Cpu);
         assert_eq!(
@@ -800,6 +856,177 @@ mod tests {
         let mut a = adapter(Tier::P1440, 60, 1.0);
         let idle = own(8000.0, 9000.0, 4.0, Limit::None);
         assert!(run(&mut a, 0, 60, &idle, None).is_empty());
+    }
+
+    /// The call of 27 November, 15:23:20Z: 2160p 60 on a 3024x1964 Mac, sending 1456x948 to
+    /// a guest's 1824x950 viewport, a mostly static screen. The budget, min(target, estimate),
+    /// read 0.6 Mbps while the guest saw a 5.3–5.9 Mbps estimate, no limit, no loss and no
+    /// freezes; here the target is the low one. It went to 30 fps for 32 s.
+    fn low_target_call() -> Adapter {
+        let mut a = warm(Adapter::new(Tier::P2160, 60, RETINA_14, 1.0));
+        a.set_limit(Some((1456, 948)));
+        let floor = a.floor(0);
+        assert!(
+            (750.0..850.0).contains(&floor),
+            "logged as 0.8 Mbps: {floor}"
+        );
+        a
+    }
+
+    #[test]
+    fn a_low_target_with_estimate_headroom_is_not_trouble() {
+        let mut a = low_target_call();
+        let idle = own(600.0, 5600.0, 24.0, Limit::None);
+        assert!(run(&mut a, 0, 120, &idle, Some(&viewer(0.0, 0))).is_empty());
+        assert_eq!(a.level(), l(Tier::P2160, 60));
+    }
+
+    #[test]
+    fn a_real_drop_in_the_estimate_still_steps_down_as_fast() {
+        // The estimate itself falls to 0.6 Mbps: 3 s, as before.
+        let mut a = low_target_call();
+        let dropped = own(600.0, 650.0, 40.0, Limit::Bandwidth);
+        assert_eq!(
+            run(&mut a, 0, 5, &dropped, Some(&viewer(0.0, 0))),
+            vec![(3, l(Tier::P2160, 30))]
+        );
+    }
+
+    #[test]
+    fn viewer_distress_still_counts_with_a_low_target() {
+        let idle = own(600.0, 5600.0, 24.0, Limit::None);
+        for distress in [viewer(8.0, 0), viewer(0.0, 3)] {
+            let mut a = low_target_call();
+            assert_eq!(
+                run(&mut a, 0, 4, &idle, Some(&distress)),
+                vec![(3, l(Tier::P2160, 30))]
+            );
+        }
+        let mut a = low_target_call();
+        let cpu = own(600.0, 5600.0, 24.0, Limit::Cpu);
+        assert_eq!(run(&mut a, 0, 4, &cpu, None), vec![(3, l(Tier::P2160, 30))]);
+    }
+
+    /// The first seconds after publishing, as on 27 November at 15:21:00Z: the estimate ramps
+    /// up from 0.3 Mbps, the encoder's target behind it, and libwebrtc drops frames until it
+    /// passes 2160p's floor.
+    fn ramp(t: u32) -> NetSnapshot {
+        const RAMP: [f64; 12] = [
+            300.0, 600.0, 1000.0, 1000.0, 1500.0, 1800.0, 2200.0, 2600.0, 3000.0, 4000.0, 5000.0,
+            5600.0,
+        ];
+        let bwe = RAMP[(t as usize).min(RAMP.len() - 1)];
+        if bwe < 2500.0 {
+            own(bwe * 0.9, bwe, 20.0, Limit::Bandwidth)
+        } else {
+            own(bwe * 0.9, bwe, 60.0, Limit::None)
+        }
+    }
+
+    fn run_trace(
+        a: &mut Adapter,
+        secs: u32,
+        own: impl Fn(u32) -> NetSnapshot,
+        v: Option<&NetSnapshot>,
+    ) -> Vec<(u32, Level)> {
+        (0..secs)
+            .filter_map(|t| a.update(f64::from(t), &own(t), v).map(|c| (t, c.to)))
+            .collect()
+    }
+
+    #[test]
+    fn nobody_watching_is_no_bandwidth_trouble() {
+        // Logged then: "2160p 60 fps → 1440p 30 fps: budget 1.0 Mbps < 2.5 Mbps needed", 5 s
+        // after publishing, with nobody else in the room, and back up 13 s later.
+        let mut a = Adapter::new(Tier::P2160, 60, RETINA_14, 1.0);
+        a.set_watched(false);
+        assert!(run_trace(&mut a, 40, ramp, None).is_empty());
+        // Squeezed for real, still nobody there: nothing.
+        let squeezed = own(900.0, 1000.0, 20.0, Limit::Bandwidth);
+        assert!(run(&mut a, 40, 30, &squeezed, None).is_empty());
+        // Someone joins: now it counts, 1 s for a severe squeeze as always.
+        a.set_watched(true);
+        assert_eq!(
+            run(&mut a, 70, 3, &squeezed, Some(&viewer(0.0, 0))),
+            vec![(71, l(Tier::P1440, 30))]
+        );
+    }
+
+    #[test]
+    fn nobody_watching_still_steps_down_for_cpu() {
+        let mut a = adapter(Tier::Native, 60, 1.0);
+        a.set_watched(false);
+        let cpu = own(9000.0, 9000.0, 25.0, Limit::Cpu);
+        assert_eq!(
+            run(&mut a, 0, 5, &cpu, None),
+            vec![(3, l(Tier::Native, 30))]
+        );
+    }
+
+    #[test]
+    fn the_ramp_after_publishing_is_not_trouble() {
+        // The same ramp with a viewer already waiting.
+        let mut a = Adapter::new(Tier::P2160, 60, RETINA_14, 1.0);
+        assert!(run_trace(&mut a, 40, ramp, Some(&viewer(0.0, 0))).is_empty());
+        assert_eq!(a.level(), l(Tier::P2160, 60));
+    }
+
+    #[test]
+    fn a_ramp_that_stays_low_counts_once_it_had_time() {
+        // A 1 Mbps uplink from the start: the estimate gets to 1.0 and stays there. Severe
+        // (under half of 2.5), so 1 s once the 10 s ramp is over.
+        let mut a = Adapter::new(Tier::P2160, 60, RETINA_14, 1.0);
+        let low = |t: u32| ramp(t.min(3));
+        assert_eq!(
+            run_trace(&mut a, 13, low, Some(&viewer(0.0, 0))),
+            vec![(11, l(Tier::P1440, 30))]
+        );
+    }
+
+    #[test]
+    fn a_drop_during_the_ramp_counts_at_once() {
+        // Up to 5 Mbps, then down to 0.6: that's a drop, not a ramp.
+        let mut a = Adapter::new(Tier::P2160, 60, RETINA_14, 1.0);
+        let trace = |t: u32| {
+            if t < 4 {
+                own(4500.0, 5000.0, 60.0, Limit::None)
+            } else {
+                own(550.0, 600.0, 20.0, Limit::Bandwidth)
+            }
+        };
+        let changes = run_trace(&mut a, 8, trace, Some(&viewer(0.0, 0)));
+        assert_eq!(changes[0], (5, l(Tier::P1080, 30)), "{changes:?}");
+    }
+
+    #[test]
+    fn a_low_max_bitrate_counts_during_the_ramp() {
+        // `--bitrate-kbps 800` at 1080p 60 (floor 1.0): the ramp can't lift that, so 3 s.
+        let mut a = Adapter::new(Tier::P1080, 60, RETINA_14, 1.0);
+        a.set_max_kbps(800.0);
+        let capped = own(800.0, 1700.0, 60.0, Limit::None);
+        assert_eq!(
+            run(&mut a, 0, 60, &capped, Some(&viewer(0.0, 0))),
+            vec![(3, l(Tier::P1080, 30))]
+        );
+    }
+
+    #[test]
+    fn the_max_bitrate_caps_the_budget_both_ways() {
+        // Capped at 1.3 Mbps (the viewer's downlink, or a low setting) under a 9 Mbps estimate:
+        // down to a level the cap carries, and no step back up into one it doesn't.
+        let mut a = adapter(Tier::P1440, 60, 1.0);
+        a.set_max_kbps(1300.0);
+        let capped = own(1300.0, 9000.0, 40.0, Limit::None);
+        assert_eq!(
+            run(&mut a, 0, 120, &capped, None),
+            vec![(3, l(Tier::P1440, 30))]
+        );
+        // The cap lifted: back up after the usual calm.
+        a.set_max_kbps(8000.0);
+        assert_eq!(
+            run(&mut a, 120, 12, &good(), None),
+            vec![(130, l(Tier::P1440, 60))]
+        );
     }
 
     #[test]
