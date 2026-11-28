@@ -145,6 +145,11 @@ entry, never another app's, and macOS is asked again. That is the way out when S
 shows TwinCursor switched on but macOS doesn't apply it, as can happen when the entry belongs to a
 differently signed copy of the app (see [Releasing](RELEASING.md)).
 
+macOS's own prompt ("… would like to record this computer's screen and audio") can stay on
+screen after Screen Recording is turned on some other way than its button, even after macOS
+reopens the app: it belongs to macOS, not to TwinCursor (the `tc-engine permissions --request`
+that asked has exited by then), and goes when it is answered or closed.
+
 A grant made in the middle of a call needs no new call: the sharer's engine makes its input
 injector at the first grant and tries again at every later one, asking macOS each time. If the
 engine still refuses while the app's fresh check says yes, the bar says "macOS says
