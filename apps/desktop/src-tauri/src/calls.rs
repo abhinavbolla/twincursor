@@ -33,7 +33,8 @@ use crate::accounts::{AccountShell, AccountView, Me};
 use crate::engine::{EnvHook, Output, Plan, Quality, Role, Sink};
 use crate::link;
 use crate::seams::{
-    Awake, Clipboard, Clock, EngineHandle, EngineSpec, Engines, Permission, Permits,
+    Awake, Clipboard, Clock, EngineHandle, EngineSpec, Engines, GrantedTo, Permission,
+    PermitMemory, PermitNotes, Permits,
 };
 use crate::snapshot::Snapshot;
 
@@ -227,7 +228,8 @@ pub struct HomeView {
     /// A permission needed right now, for "Open Settings".
     pub needs: Option<Permission>,
     /// `needs` is still refused after macOS was asked and the person went to System Settings
-    /// or tried again: the window offers to reset TwinCursor's entry and ask again.
+    /// or tried again (in this launch or an earlier one of this build), or right after asking
+    /// when an older build had it: the window offers to reset TwinCursor's entry and ask again.
     pub stuck: bool,
     /// Someone who would have been given control but for Accessibility, once it is on: one
     /// click gives it, armed like a knock.
@@ -252,6 +254,8 @@ pub struct Setup {
     pub engines: Arc<dyn Engines>,
     pub clipboard: Arc<dyn Clipboard>,
     pub permits: Arc<dyn Permits>,
+    /// What this build asked for and did about permissions in earlier launches.
+    pub memory: Arc<dyn PermitMemory>,
     pub clock: Arc<dyn Clock>,
     pub options: Options,
     /// The home view, each time it changes.
@@ -325,12 +329,19 @@ struct State {
     needs: Option<Permission>,
     failures: u32,
     knock_trouble_since: Option<Instant>,
-    /// Permissions macOS was asked for in this run (its prompt shows once).
+    /// Permissions macOS was asked for by this build, in this launch or an earlier one (its
+    /// prompt shows once).
     requested: HashSet<Permission>,
     /// See [`HomeView::stuck`].
     stuck: bool,
-    /// Permissions the window's Open Settings was used for in this run.
+    /// Permissions the window's Open Settings was used for by this build.
     sent_to_settings: HashSet<Permission>,
+    /// This build's stamp, and the last build each permission was granted to
+    /// ([`PermitNotes`]).
+    build: String,
+    granted_to: HashMap<Permission, String>,
+    /// What was last saved, so a change is written once.
+    saved_notes: Option<PermitNotes>,
     /// The re-check timer is running.
     rechecking: bool,
     /// When the needed permission appeared or was last acted on, for [`recheck_delay`].
@@ -363,6 +374,43 @@ struct State {
 }
 
 impl State {
+    /// What to remember across launches.
+    fn notes(&self) -> PermitNotes {
+        let mut asked: Vec<Permission> = self.requested.iter().copied().collect();
+        let mut sent: Vec<Permission> = self.sent_to_settings.iter().copied().collect();
+        let mut granted_to: Vec<GrantedTo> = self
+            .granted_to
+            .iter()
+            .map(|(p, b)| GrantedTo {
+                permission: *p,
+                build: b.clone(),
+            })
+            .collect();
+        asked.sort_by_key(|p| p.word());
+        sent.sort_by_key(|p| p.word());
+        granted_to.sort_by_key(|g| g.permission.word());
+        PermitNotes {
+            build: self.build.clone(),
+            asked,
+            sent_to_settings: sent,
+            granted_to,
+        }
+    }
+
+    /// macOS refuses `which` although an older build of the app had it: the "on" switch in
+    /// System Settings is most likely that older copy's.
+    fn older_copy_had(&self, which: Permission) -> bool {
+        self.granted_to
+            .get(&which)
+            .is_some_and(|build| *build != self.build)
+    }
+
+    /// macOS said `which` is granted to this build.
+    fn granted_here(&mut self, which: Permission) {
+        let build = self.build.clone();
+        self.granted_to.insert(which, build);
+    }
+
     fn free(&self) -> bool {
         self.stage == Stage::Idle && self.engine.as_ref().is_none_or(|r| r.handle.is_done())
     }
@@ -448,6 +496,46 @@ struct Inner {
 
 impl Calls {
     pub fn new(setup: Setup) -> Calls {
+        let build = setup.memory.build();
+        let notes = setup.memory.load();
+        let same_build = notes.build == build;
+        let (requested, sent_to_settings): (HashSet<Permission>, HashSet<Permission>) =
+            if same_build {
+                (
+                    notes.asked.iter().copied().collect(),
+                    notes.sent_to_settings.iter().copied().collect(),
+                )
+            } else {
+                Default::default()
+            };
+        let granted_to: HashMap<Permission, String> = notes
+            .granted_to
+            .iter()
+            .map(|g| (g.permission, g.build.clone()))
+            .collect();
+        let words = |set: &HashSet<Permission>| {
+            let mut w: Vec<&str> = set.iter().map(|p| p.word()).collect();
+            w.sort_unstable();
+            w.join(", ")
+        };
+        if !requested.is_empty() || !sent_to_settings.is_empty() {
+            crate::applog::line(format!(
+                "permission: an earlier launch of this build asked macOS for [{}] and opened System Settings for [{}]",
+                words(&requested),
+                words(&sent_to_settings)
+            ));
+        }
+        let older: HashSet<Permission> = granted_to
+            .iter()
+            .filter(|(_, b)| **b != build)
+            .map(|(p, _)| *p)
+            .collect();
+        if !older.is_empty() {
+            crate::applog::line(format!(
+                "permission: an older build had [{}]; if macOS refuses it now, its switch is most likely that older copy's",
+                words(&older)
+            ));
+        }
         let state = State {
             account: AccountView {
                 configured: setup.account.account().is_ok(),
@@ -464,9 +552,12 @@ impl Calls {
             needs: None,
             failures: 0,
             knock_trouble_since: None,
-            requested: HashSet::new(),
+            requested,
             stuck: false,
-            sent_to_settings: HashSet::new(),
+            sent_to_settings,
+            build,
+            granted_to,
+            saved_notes: same_build.then_some(notes),
             rechecking: false,
             recheck_from: setup.clock.now(),
             rechecked: None,
@@ -896,9 +987,25 @@ impl Calls {
 
     // Permissions.
 
-    /// Whether `which` is granted, asking macOS the first time it is missing in this run. Sets
-    /// or clears what the view says is needed. Refused again after macOS was asked, it is
-    /// [`HomeView::stuck`]. While it is missing it is checked again on [`recheck_delay`]'s schedule.
+    /// Saves what the permission flows remember, if it changed.
+    fn remember(&self) {
+        let notes = {
+            let mut s = self.lock();
+            let notes = s.notes();
+            if s.saved_notes.as_ref() == Some(&notes) {
+                return;
+            }
+            s.saved_notes = Some(notes.clone());
+            notes
+        };
+        self.inner.setup.memory.save(&notes);
+    }
+
+    /// Whether `which` is granted, asking macOS the first time this build finds it missing
+    /// (remembered across launches). Sets or clears what the view says is needed. Refused again
+    /// after macOS was asked, or refused right after asking when an older build had it, it is
+    /// [`HomeView::stuck`]. While it is missing it is checked again on [`recheck_delay`]'s
+    /// schedule. Never resets anything: Reset and ask again stays the person's click.
     async fn ensure(&self, which: Permission) -> Result<bool, String> {
         let permits = self.inner.setup.permits.clone();
         let asked = self.lock().requested.contains(&which);
@@ -926,7 +1033,7 @@ impl Calls {
             if granted { "granted" } else { "not granted" },
             match (requested, asked) {
                 (true, _) => ", after asking macOS",
-                (false, true) => ", macOS was asked earlier in this run",
+                (false, true) => ", macOS was asked earlier by this build",
                 (false, false) => "",
             }
         ));
@@ -936,6 +1043,7 @@ impl Calls {
                 s.requested.insert(which);
             }
             if granted {
+                s.granted_here(which);
                 if s.needs == Some(which) {
                     Self::no_longer_needed(&mut s, None);
                 }
@@ -944,12 +1052,13 @@ impl Calls {
                     s.stuck = false;
                 }
                 s.needs = Some(which);
-                if asked {
+                if asked || s.older_copy_had(which) {
                     s.stuck = true;
                 }
                 s.recheck_from = self.now();
             }
         }
+        self.remember();
         if !granted {
             self.start_rechecking();
         }
@@ -1041,10 +1150,13 @@ impl Calls {
                         s.rechecked = Some((which, granted));
                     }
                     if granted {
+                        s.granted_here(which);
                         let notice = (which == Permission::Accessibility && s.owed.is_none())
                             .then_some(ACCESSIBILITY_ON);
                         Self::no_longer_needed(&mut s, notice);
-                    } else if s.requested.contains(&which) && s.sent_to_settings.contains(&which) {
+                    } else if s.requested.contains(&which)
+                        && (s.sent_to_settings.contains(&which) || s.older_copy_had(which))
+                    {
                         s.stuck = true;
                     }
                 }
@@ -1055,6 +1167,7 @@ impl Calls {
                 )),
             }
         }
+        self.remember();
         self.emit();
     }
 
@@ -1069,6 +1182,7 @@ impl Calls {
             s.sent_to_settings.insert(which);
             s.recheck_from = self.now();
         }
+        self.remember();
         self.start_rechecking();
     }
 
@@ -1105,6 +1219,13 @@ impl Calls {
             let mut s = self.lock();
             s.requested.insert(which);
             s.sent_to_settings.remove(&which);
+            if code == 0 {
+                // tccutil cleared the entry an older copy may have had.
+                s.granted_to.remove(&which);
+            }
+            if granted {
+                s.granted_here(which);
+            }
             s.stuck = false;
             s.recheck_from = self.now();
             s.rechecked = None;
@@ -1112,6 +1233,7 @@ impl Calls {
                 Self::no_longer_needed(&mut s, None);
             }
         }
+        self.remember();
         self.start_rechecking();
         self.emit();
         if code != 0 {

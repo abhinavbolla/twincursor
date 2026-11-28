@@ -238,6 +238,15 @@ export const SCENARIOS: readonly Scenario[] = [
     "Screen Recording still refused after asking and opening System Settings",
     homeView({ needs: "screen_recording", stuck: true }),
   ),
+  panel(
+    "needs-relaunch",
+    "After macOS reopened the app: the first Share already offers Reset and ask again",
+    homeView({
+      needs: "screen_recording",
+      stuck: true,
+      error: "TwinCursor needs Screen Recording to share your screen. Turn it on in System Settings, then try again.",
+    }),
+  ),
   panel("starting", "Share was clicked", homeView({ stage: { kind: "starting" } })),
   panel(
     "hosting",
@@ -303,6 +312,17 @@ export const SCENARIOS: readonly Scenario[] = [
       needs: "accessibility",
       stuck: true,
       notice: `${SAM.name} was let in without control: TwinCursor needs Accessibility to give control.`,
+    }),
+    withSam(),
+  ),
+  bar(
+    "needs-relaunch",
+    "After a relaunch, the first Give control already offers Reset and ask again",
+    hosting({
+      members: admitted(SAM),
+      needs: "accessibility",
+      stuck: true,
+      error: "TwinCursor needs Accessibility to give control. Turn it on in System Settings, then try again.",
     }),
     withSam(),
   ),

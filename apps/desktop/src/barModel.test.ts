@@ -243,6 +243,12 @@ describe("the bar's sections", () => {
     expect(bar("notice-restart", { dismissed: new Set([long]), error: null }).notices).toEqual([]);
   });
 
+  it("offers the reset at once after a relaunch, beside Open Settings", () => {
+    const m = bar("needs-relaunch");
+    expect(m.needsAccessibility && m.stuck).toBe(true);
+    expect(m.notices).toEqual([]);
+  });
+
   it("has the link, the numbers, a Give control row per guest and the mic in its menu", () => {
     const menu = bar("menu").menu;
     expect(menu.link).toBe("twincursor://call/0123456789abcdef0123456789abcdef");

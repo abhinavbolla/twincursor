@@ -211,6 +211,151 @@ impl Permits for EnginePermits {
     }
 }
 
+/// What the permission flows remember across launches, so that a relaunch (macOS quits and
+/// reopens the app when Screen Recording is turned on) doesn't forget that this build already
+/// asked macOS and sent the person to System Settings, and so that a new build can tell that
+/// an older copy had a permission macOS now refuses: the "on" switch is most likely that older
+/// copy's (builds are ad hoc signed). Nothing secret; never decides anything by itself, it only
+/// lets the window offer Reset and ask again sooner (`calls.rs`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PermitNotes {
+    /// The build `asked` and `sent_to_settings` are about ([`build_stamp`]).
+    #[serde(default)]
+    pub build: String,
+    /// Permissions that build asked macOS for.
+    #[serde(default)]
+    pub asked: Vec<Permission>,
+    /// Permissions that build opened System Settings for.
+    #[serde(default)]
+    pub sent_to_settings: Vec<Permission>,
+    /// The last build macOS said each permission was granted to, kept across builds.
+    #[serde(default)]
+    pub granted_to: Vec<GrantedTo>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GrantedTo {
+    pub permission: Permission,
+    pub build: String,
+}
+
+/// Where [`PermitNotes`] are kept.
+pub trait PermitMemory: Send + Sync {
+    /// This build's stamp.
+    fn build(&self) -> String;
+    /// What was saved, or nothing.
+    fn load(&self) -> PermitNotes;
+    fn save(&self, notes: &PermitNotes);
+}
+
+/// Which build of the app this is: the size and modification time of its executable, which
+/// every build writes anew. Two builds macOS would tell apart (a new ad hoc signature) never
+/// share one; a copy of the same build may get a new one, which only means it starts fresh.
+pub fn build_stamp() -> String {
+    let meta = std::env::current_exe().and_then(std::fs::metadata);
+    match meta {
+        Ok(meta) => {
+            let modified = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .unwrap_or_default();
+            format!(
+                "{}-{}.{:09}",
+                meta.len(),
+                modified.as_secs(),
+                modified.subsec_nanos()
+            )
+        }
+        Err(_) => String::from("unknown"),
+    }
+}
+
+/// The notes in a small JSON file in the app's config folder, readable by this user only.
+pub struct FileMemory {
+    pub path: std::path::PathBuf,
+    pub build: String,
+}
+
+impl PermitMemory for FileMemory {
+    fn build(&self) -> String {
+        self.build.clone()
+    }
+
+    fn load(&self) -> PermitNotes {
+        match std::fs::read_to_string(&self.path) {
+            Ok(text) => serde_json::from_str(&text).unwrap_or_else(|e| {
+                crate::applog::line(format!(
+                    "permission: {} couldn't be read, starting afresh: {e}",
+                    self.path.display()
+                ));
+                PermitNotes::default()
+            }),
+            Err(_) => PermitNotes::default(),
+        }
+    }
+
+    fn save(&self, notes: &PermitNotes) {
+        if let Err(e) = write_private(
+            &self.path,
+            &serde_json::to_string_pretty(notes).unwrap_or_default(),
+        ) {
+            crate::applog::line(format!(
+                "permission: {} couldn't be saved: {e}",
+                self.path.display()
+            ));
+        }
+    }
+}
+
+/// Writes `text` to `path` through a temporary file, readable and writable by this user only.
+fn write_private(path: &std::path::Path, text: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let tmp = path.with_extension("json.tmp");
+    let _ = std::fs::remove_file(&tmp);
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(&tmp)?;
+    file.write_all(text.as_bytes())?;
+    file.sync_all()?;
+    std::fs::rename(&tmp, path)
+}
+
+/// Notes in memory only, for `--script` mode and tests: nothing is written anywhere.
+pub struct MemoryNotes {
+    pub build: Mutex<String>,
+    pub notes: Mutex<PermitNotes>,
+}
+
+impl MemoryNotes {
+    pub fn new(build: &str) -> MemoryNotes {
+        MemoryNotes {
+            build: Mutex::new(build.to_owned()),
+            notes: Mutex::new(PermitNotes::default()),
+        }
+    }
+}
+
+impl PermitMemory for MemoryNotes {
+    fn build(&self) -> String {
+        self.build.lock().unwrap().clone()
+    }
+    fn load(&self) -> PermitNotes {
+        self.notes.lock().unwrap().clone()
+    }
+    fn save(&self, notes: &PermitNotes) {
+        *self.notes.lock().unwrap() = notes.clone();
+    }
+}
+
 /// What a reset says where there is no permission list to reset.
 pub const NOTHING_TO_RESET: &str = "There's no permission to reset here.";
 
@@ -316,6 +461,53 @@ mod tests {
         let a = clock.now();
         clock.advance(Duration::from_millis(1500));
         assert_eq!(clock.now() - a, Duration::from_millis(1500));
+    }
+
+    #[test]
+    fn permission_notes_round_trip_in_a_private_file() {
+        let dir = std::env::temp_dir().join(format!("twincursor-notes-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let memory = FileMemory {
+            path: dir.join("permissions.json"),
+            build: "b1".into(),
+        };
+        assert_eq!(memory.load(), PermitNotes::default(), "nothing saved yet");
+        let notes = PermitNotes {
+            build: "b1".into(),
+            asked: vec![Permission::ScreenRecording],
+            sent_to_settings: vec![Permission::ScreenRecording],
+            granted_to: vec![GrantedTo {
+                permission: Permission::Accessibility,
+                build: "b0".into(),
+            }],
+        };
+        memory.save(&notes);
+        assert_eq!(memory.load(), notes);
+        let text = std::fs::read_to_string(&memory.path).unwrap();
+        assert!(text.contains("\"screen_recording\""), "{text}");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&memory.path)
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        std::fs::write(&memory.path, "not json").unwrap();
+        assert_eq!(
+            memory.load(),
+            PermitNotes::default(),
+            "a bad file starts afresh"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn the_build_stamp_names_this_executable() {
+        let stamp = build_stamp();
+        assert_ne!(stamp, "unknown");
+        assert_eq!(stamp, build_stamp());
     }
 
     #[test]

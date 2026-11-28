@@ -99,7 +99,7 @@ The same two windows, with Windows' conventions (`native.rs`, `surfaces.rs`):
 | Sharing | "You're sharing your screen" with **Stop sharing**, the call link with **Copy link**; Call rings people into the call, and rows say "Ringing…" or "In the call"; a ring that went unanswered or was declined says "No answer" or "Declined" (muted) for 10 s after the panel first sees it, then the row shows **Call** again (`ringOutcomes.ts`) |
 | Knocking | "Waiting for **Alex** to let you in…" with **Cancel** |
 | In a call | "In **Alex**'s call" with **Leave** |
-| Needs Screen Recording | "TwinCursor needs Screen Recording to share your screen." with **Open Settings**. Still refused after macOS was asked and you went to System Settings or tried again: "macOS still says no. If TwinCursor is already on in the list, it may be the switch from an older copy." with **Open Settings** and **Reset and ask again** |
+| Needs Screen Recording | "TwinCursor needs Screen Recording to share your screen." with **Open Settings**. Still refused after macOS was asked and you went to System Settings or tried again (also in an earlier launch of the same build, so the first Share after macOS reopens the app has it), or at the first ask when an older build had it: "macOS still says no. If TwinCursor is already on in the list, it may be the switch from an older copy." with **Open Settings** and **Reset and ask again** |
 | Error, notice | One line each, closable; an error in the bad colour and stays until closed, a notice goes after 6 s (paused under the pointer) |
 | Server problem | A muted line pinned to the bottom |
 
@@ -148,7 +148,8 @@ Sections under the row:
   often, stopping after ten minutes until the next click), so it goes by itself once
   Accessibility is on.
 - **Still refused**: once macOS was asked and you went to System Settings (Open Settings) or
-  tried again, and macOS still says no: "macOS still says no. If TwinCursor is already on in the
+  tried again, in this launch or an earlier one of the same build, or at the first ask when an
+  older build had Accessibility, and macOS still says no: "macOS still says no. If TwinCursor is already on in the
   list, it may be the switch from an older copy." **Open Settings** (quiet) and **Reset and ask
   again**, which clears TwinCursor's own entry in the Accessibility list and asks macOS again.
 - **Accessibility is on**: after Let in with control or Give control found it missing and it is

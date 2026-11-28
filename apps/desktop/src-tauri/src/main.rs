@@ -41,7 +41,8 @@ use accounts::{AccountShell, AccountView};
 use calls::{Calls, HomeView, Options, Setup};
 use engine::{Output, Quality, Sink, TestHooks};
 use seams::{
-    EnginePermits, MemoryClipboard, RealEngines, ScriptPermits, SystemClipboard, SystemClock,
+    EnginePermits, FileMemory, MemoryClipboard, MemoryNotes, PermitMemory, RealEngines,
+    ScriptPermits, SystemClipboard, SystemClock,
 };
 use surfaces::Hold;
 use windows::{HeldPermits, Windows};
@@ -59,6 +60,19 @@ struct EngineInfo {
     error: Option<String>,
     in_bundle: bool,
     app_pid: u32,
+}
+
+/// What the permission flows remember across launches of one build: `permissions.json` in the
+/// app's config folder, or memory only if there is no such folder.
+fn permit_memory(app: &AppHandle) -> Arc<dyn PermitMemory> {
+    let build = seams::build_stamp();
+    match app.path().app_config_dir() {
+        Ok(dir) => Arc::new(FileMemory {
+            path: dir.join("permissions.json"),
+            build,
+        }),
+        Err(_) => Arc::new(MemoryNotes::new(&build)),
+    }
 }
 
 fn settings_path(app: &AppHandle) -> Result<PathBuf, String> {
@@ -455,6 +469,7 @@ fn make_calls(
             }),
             clipboard: Arc::new(MemoryClipboard::default()),
             permits: Arc::new(ScriptPermits),
+            memory: Arc::new(MemoryNotes::new("script")),
             clock: Arc::new(SystemClock),
             options: Options {
                 quality: run.script.quality(),
@@ -476,6 +491,7 @@ fn make_calls(
                 inner: EnginePermits,
                 windows: windows.clone(),
             }),
+            memory: permit_memory(app),
             clock: Arc::new(SystemClock),
             options: Options {
                 quality: Quality::K4,

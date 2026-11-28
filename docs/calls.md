@@ -118,7 +118,12 @@ request down, so the guest isn't left waiting, and says why ("Sam wasn't given c
 TwinCursor needs Accessibility."); they can ask again once it is granted. The
 microphone is asked for by the engine when a call starts.
 
-The app asks macOS once per run. While a permission is needed, the app checks it again
+The app asks macOS once per build, not once per launch: what this build asked for and opened
+System Settings for is kept in `permissions.json` in the app's config folder, with the last build
+each permission was granted to, so a relaunch (macOS quits and reopens the app when Screen
+Recording is turned on) doesn't forget it and doesn't put up another prompt. A build is its
+executable's size and modification time; a new build is a new app to macOS and starts fresh.
+While a permission is needed, the app checks it again
 (`tc-engine permissions`, which never prompts): every 2 s for two minutes after the need
 appeared or you last clicked, opened Settings or reset, then every 15 s, and not at all after ten
 minutes, until the next click checks afresh. So the window stops asking soon after it is turned
@@ -131,8 +136,10 @@ removed), or the call ends, so it is never a promise for someone who has gone. A
 too, the hotkey and Take back alike, even before anything was given: Give control in the menu
 stays for a deliberate grant.
 
-Still refused after macOS was asked, and after either Open Settings or another attempt, the
-permission is `stuck`. The window then offers **Reset and ask again** (`reset_permission`):
+Still refused after macOS was asked, and after either Open Settings or another attempt (in this
+launch or an earlier one of the same build), the permission is `stuck`. It is `stuck` straight
+after the first ask, too, when an older build had it: the "on" switch in System Settings is then
+almost certainly that older copy's. Nothing is reset by itself. The window then offers **Reset and ask again** (`reset_permission`):
 `tccutil reset Accessibility dev.twincursor.desktop` (or `ScreenCapture`) clears TwinCursor's own
 entry, never another app's, and macOS is asked again. That is the way out when System Settings
 shows TwinCursor switched on but macOS doesn't apply it, as can happen when the entry belongs to a
@@ -145,7 +152,8 @@ Accessibility is on, but this share can't use it yet. Stop and share again for i
 effect."
 
 Every check, request and reset is written to the app's log with its answer, whether macOS was
-asked, and tccutil's exit code; a re-check is written only when its answer changes.
+asked, and tccutil's exit code; a re-check is written only when its answer changes. At start the
+log says what an earlier launch of this build, or an older build, left in `permissions.json`.
 
 ## What the window gets
 
