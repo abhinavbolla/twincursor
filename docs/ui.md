@@ -127,8 +127,10 @@ row's one button, **Mute**, **More**, and **Stop** (sharer) or **Leave** (guest)
 
 While anyone is in control, the row drops the faces and More so the line, the hotkey and the
 button fit. Names in the row are first names. Buttons keep their size and the line gives way,
-but a name is never cut below about six characters: before that, the row drops the faces, then
-the keycaps (`fit.ts`; Take back's tooltip still names ⌃⌥⌘R).
+but the faces go before a name is cut at all, and a name is never cut below about six characters
+while there are keycaps to drop (`fit.ts`; Take back's tooltip still names ⌃⌥⌘R). WebKit cuts
+text that is a fraction of a point too wide, so a seven-letter name in "… can take control" with
+its faces showed five letters and "…" until the faces made way.
 
 Sections under the row:
 
@@ -156,7 +158,9 @@ Sections under the row:
 - **Share again**: if the running share's engine still can't inject although the app's own check
   says Accessibility is on, the error reads "macOS says Accessibility is on, but this share can't
   use it yet. Stop and share again for it to take effect."
-- **Notices**: errors first, then notices; at most two, each closable. A notice goes away by
+- **Notices**: errors first, then notices; at most two, each closable. A line another one says
+  in full shows once, as the longer one: the switch to H.264 arrives from the engine and again
+  from the app with "Control was reset…" added. A notice goes away by
   itself after 6 s, paused while the pointer is over it; an error stays until closed
   (`notices.ts`).
 - **Menu** (More; closes on a second click or Escape): the call link and **Copy link**, the
