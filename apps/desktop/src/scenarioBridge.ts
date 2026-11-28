@@ -137,6 +137,7 @@ export function scenarioBridge(scenario: Scenario, base: Bridge, platform: Platf
       return Promise.resolve(account);
     },
     platformInfo: () => Promise.resolve(platform),
+    noteAction: () => Promise.resolve(),
     share: () => {
       if (!platform.can_share) {
         return refuse(CANT_SHARE);

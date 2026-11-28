@@ -61,7 +61,10 @@ control** again. If it keeps saying "macOS still says no" although TwinCursor is
 click **Reset and ask again** and turn it on once more when macOS asks.
 
 On a Mac, the app's log is `~/Library/Logs/TwinCursor/twincursor.log` (times in UTC). It never
-holds your sign-in or a call link.
+holds your sign-in or a call link. It has a line for every click that reaches the app (`action:
+Take back`, `action: Stop sharing`, …), how control ended (`control: Sam no longer controls: taken
+back with Take back`), mute changes, and every 10 s the call's numbers (`stats: 3840x2160 h265
+59.8 fps 9184 kbps rtt 4 ms`).
 
 ## Start a call
 
