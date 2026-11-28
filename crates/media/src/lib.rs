@@ -5,6 +5,7 @@
 pub mod adapt;
 pub mod audio;
 pub mod capture;
+pub mod clock;
 pub mod latency;
 pub mod link;
 pub mod marker;

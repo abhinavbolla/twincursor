@@ -1,5 +1,8 @@
 //! Latency sample collection and percentile summaries.
 
+use std::collections::VecDeque;
+use std::time::{Duration, Instant};
+
 use serde::Serialize;
 
 /// Summary of a set of latency samples, in milliseconds.
@@ -19,6 +22,41 @@ impl std::fmt::Display for Summary {
             "p50 {:.1} ms  p95 {:.1} ms  max {:.1} ms  (n={})",
             self.p50, self.p95, self.max, self.count
         )
+    }
+}
+
+/// Samples of the last [`Recent::KEEP`], each with when it was taken, so a figure can cover
+/// exactly the window it claims.
+#[derive(Debug, Default, Clone)]
+pub struct Recent {
+    samples: VecDeque<(Instant, f64)>,
+}
+
+impl Recent {
+    /// The longest window anyone asks for.
+    pub const KEEP: Duration = Duration::from_secs(60);
+
+    pub fn push(&mut self, at: Instant, value: f64) {
+        while self
+            .samples
+            .front()
+            .is_some_and(|&(t, _)| at.saturating_duration_since(t) > Self::KEEP)
+        {
+            self.samples.pop_front();
+        }
+        self.samples.push_back((at, value));
+    }
+
+    /// The samples taken in the `window` before `now`, plus `shift`, summarized: `None` when
+    /// there are none, never an older figure.
+    pub fn summary(&self, now: Instant, window: Duration, shift: f64) -> Option<Summary> {
+        let values: Vec<f64> = self
+            .samples
+            .iter()
+            .filter(|&&(t, _)| t <= now && now.duration_since(t) <= window)
+            .map(|&(_, v)| v + shift)
+            .collect();
+        summarize(&values)
     }
 }
 
@@ -68,6 +106,29 @@ mod tests {
         assert_eq!(s.p95, 95.0);
         assert_eq!(s.max, 100.0);
         assert_eq!(s.mean, 50.5);
+    }
+
+    #[test]
+    fn recent_covers_only_its_window() {
+        let t0 = Instant::now();
+        let mut r = Recent::default();
+        r.push(t0, 10.0);
+        r.push(t0 + Duration::from_secs(4), 20.0);
+        let now = t0 + Duration::from_secs(6);
+        let s = r.summary(now, Duration::from_secs(5), 0.0).unwrap();
+        assert_eq!((s.count, s.p50), (1, 20.0));
+        assert_eq!(
+            r.summary(now, Duration::from_secs(10), 1.0).unwrap().max,
+            21.0
+        );
+        // Nothing in the window: no figure, not the last one.
+        assert_eq!(
+            r.summary(now + Duration::from_secs(10), Duration::from_secs(5), 0.0),
+            None
+        );
+        // Old samples are dropped as new ones come.
+        r.push(t0 + Recent::KEEP * 2, 1.0);
+        assert_eq!(r.samples.len(), 1);
     }
 
     #[test]
