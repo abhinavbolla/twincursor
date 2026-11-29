@@ -230,9 +230,12 @@ pub async fn run(
         config.capture.max_fps,
     )));
     let codec_factor = codec_factor(config.codec);
-    let mut adapter = config
-        .adapt
-        .map(|a| Adapter::new(a.max, config.capture.max_fps, config.source, codec_factor));
+    let mut adapter = config.adapt.map(|a| {
+        let mut adapter = Adapter::new(a.max, config.capture.max_fps, config.source, codec_factor);
+        adapter.set_max_kbps(config.max_bitrate as f64 / 1000.0);
+        adapter.set_watched(!room.remote_participants().is_empty());
+        adapter
+    });
     let mut sizing = Sizing {
         source: config.source,
         fixed: (config.capture.width, config.capture.height),
@@ -244,7 +247,8 @@ pub async fn run(
     for identity in room.remote_participants().keys() {
         sizing.viewports.joined(&identity.to_string(), 0.0);
     }
-    let mut adapt_note: Option<String> = None;
+    // Why the adapter is below the top level, if it is; the note is rebuilt from it each second.
+    let mut adapt_reason: Option<String> = None;
     let mut cap = config
         .adapt
         .map(|_| BitrateCap::new(config.max_bitrate as f64 / 1000.0));
@@ -335,16 +339,21 @@ pub async fn run(
                         let t = started.elapsed().as_secs_f64();
                         if let Some(change) = a.update(t, &snap, viewer_net.as_ref()) {
                             tracing::info!(
-                                "adapt: {} → {}: {}",
-                                change.from, change.to, change.reason
+                                "adapt: {} → {}: {} ({})",
+                                change.from,
+                                change.to,
+                                change.reason,
+                                adapt_inputs(&snap, viewer_net.as_ref())
                             );
-                            let reduced = change.to != a.top();
+                            adapt_reason = (change.to != a.top()).then_some(change.reason);
                             sizing.apply(adapter.as_mut(), &send_size);
-                            let (w, h, _) = *send_size.lock().unwrap();
-                            adapt_note = reduced
-                                .then(|| format!("{} ({w}x{h}): {}", change.to, change.reason));
                         }
                     }
+                    // Rebuilt every second, so the size in it follows viewport changes too.
+                    let adapt_note = adapter.as_ref().zip(adapt_reason.as_ref()).map(|(a, why)| {
+                        let (w, h, _) = *send_size.lock().unwrap();
+                        format!("{} ({w}x{h}): {why}", a.level())
+                    });
                     if let Some(cap) = cap.as_mut() {
                         let t = started.elapsed().as_secs_f64();
                         if let Some(kbps) = cap.update(t, &snap, viewer_net.as_ref()) {
@@ -353,6 +362,9 @@ pub async fn run(
                                 max_framerate: f64::from(config.capture.max_fps),
                             });
                             tracing::info!("adapt: max bitrate {:.0} kbit/s (republishing)", kbps);
+                            if let Some(a) = adapter.as_mut() {
+                                a.set_max_kbps(kbps);
+                            }
                             match republish(&room, &publication, &track, options.clone()).await {
                                 Ok(p) => publication = p,
                                 Err(e) => tracing::warn!("republish failed: {e}"),
@@ -383,12 +395,22 @@ pub async fn run(
                 }
                 Some(RoomEvent::ParticipantConnected(p)) => {
                     let t = started.elapsed().as_secs_f64();
+                    if let Some(a) = adapter.as_mut() {
+                        a.set_watched(true);
+                    }
                     sizing.viewports.joined(&p.identity().to_string(), t);
                     if sizing.viewports.update(sizing.source, t) {
                         sizing.apply(adapter.as_mut(), &send_size);
                     }
                 }
                 Some(RoomEvent::ParticipantDisconnected(p)) => {
+                    // Its stats are no news about anyone still watching; those that are send
+                    // theirs again within a second.
+                    viewer_net = None;
+                    if let Some(a) = adapter.as_mut() {
+                        let left = p.identity();
+                        a.set_watched(room.remote_participants().keys().any(|id| *id != left));
+                    }
                     sizing.viewports.left(&p.identity().to_string());
                     if sizing.viewports.update(sizing.source, started.elapsed().as_secs_f64()) {
                         sizing.apply(adapter.as_mut(), &send_size);
@@ -509,6 +531,28 @@ impl Sizing {
         *current = new;
         self.sized_by = by;
     }
+}
+
+/// What the auto-throttle saw when it moved, for the log: the encoder's target, the bandwidth
+/// estimate, what was sent, the limit libwebrtc reported, and the viewer's loss and freezes.
+fn adapt_inputs(own: &NetSnapshot, viewer: Option<&NetSnapshot>) -> String {
+    let mbps = |kbps: f64| format!("{:.1} Mbps", kbps / 1000.0);
+    let mut out = match &own.send {
+        Some(s) => format!(
+            "target {}, estimate {}, sending {} at {:.0} fps, limit {:?}",
+            mbps(s.target_kbps),
+            own.bwe_kbps.map_or("-".to_owned(), mbps),
+            mbps(s.kbps),
+            s.fps,
+            s.limit
+        ),
+        None => "no send stats".to_owned(),
+    };
+    match viewer.and_then(|v| v.recv.as_ref()) {
+        Some(r) => out += &format!("; viewer loss {:.1}%, {} freezes", r.loss_pct, r.freezes),
+        None => out += "; no viewer stats",
+    }
+    out
 }
 
 /// How much more bitrate than H.264 a codec needs for the same text sharpness, for the
@@ -760,6 +804,32 @@ mod tests {
     use super::*;
     use livekit::webrtc::video_frame::I420Buffer;
     use std::time::Duration;
+
+    #[test]
+    fn an_adapter_step_logs_what_it_saw() {
+        use crate::netstats::{Limit, RecvStats, SendStats};
+        let own = NetSnapshot {
+            bwe_kbps: Some(5600.0),
+            send: Some(SendStats {
+                kbps: 420.0,
+                target_kbps: 600.0,
+                fps: 24.0,
+                limit: Limit::None,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let viewer = NetSnapshot {
+            recv: Some(RecvStats::default()),
+            ..Default::default()
+        };
+        assert_eq!(
+            adapt_inputs(&own, Some(&viewer)),
+            "target 0.6 Mbps, estimate 5.6 Mbps, sending 0.4 Mbps at 24 fps, limit None; \
+             viewer loss 0.0%, 0 freezes"
+        );
+        assert!(adapt_inputs(&NetSnapshot::default(), None).ends_with("; no viewer stats"));
+    }
 
     #[test]
     fn hardware_codecs_share_the_h264_floors() {
