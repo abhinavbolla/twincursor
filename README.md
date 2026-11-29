@@ -44,7 +44,7 @@ behind your hands. TwinCursor is built around three ideas:
 | | Status |
 |---|---|
 | Mac menu bar app: share, join by link, let people in, ring people you've paired with | Works; builds are unsigned |
-| Windows app, as a guest: sign in, join by link or answer a ring, watch, talk, take control | Built and started in CI; not yet tried on a real PC. It can't share its screen |
+| Windows app, as a guest: sign in, join by link or answer a ring, watch, talk, take control | Works on a real PC: sign-in, joining by link, the picture, voice both ways and remote control. It can't share its screen yet, and with a Windows guest the call uses H.264, because Windows decodes in software |
 | Sign-in with GitHub, contacts, call links | Works, on a Supabase backend |
 | Screen sharing up to 4K, with HEVC at 4K | Works: Mac sharer; Mac or Windows viewer |
 | Voice, with echo cancellation and mute | Works |

@@ -40,7 +40,7 @@ interface Props {
 const sentence = (e: unknown): string => (e instanceof Error ? e.message : String(e));
 
 /** "Copied" for a couple of seconds after copying, per thing copied. */
-function useCopied(): [string | null, (what: string, text: string) => void] {
+function useCopied(noted: (what: string) => void): [string | null, (what: string, text: string) => void] {
   const [copied, setCopied] = useState<string | null>(null);
   const timer = useRef<number | null>(null);
   useEffect(() => () => {
@@ -53,13 +53,14 @@ function useCopied(): [string | null, (what: string, text: string) => void] {
       if (!ok) {
         return;
       }
+      noted(what);
       setCopied(what);
       if (timer.current !== null) {
         window.clearTimeout(timer.current);
       }
       timer.current = window.setTimeout(() => setCopied(null), COPIED_MS);
     });
-  }, []);
+  }, [noted]);
   return [copied, copy];
 }
 
@@ -68,7 +69,11 @@ export function CallBar({ bridge, home, call, menuOpen }: Props) {
   const [dismissed, setDismissed] = useState<ReadonlySet<string>>(new Set());
   const [error, setError] = useState<string | null>(null);
   const [answered, setAnswered] = useState<number | null>(null);
-  const [copied, copy] = useCopied();
+  const noted = useCallback(
+    (what: string) => void bridge.noteAction(what === "numbers" ? "copy_numbers" : "copy_link").catch(() => undefined),
+    [bridge],
+  );
+  const [copied, copy] = useCopied(noted);
   const menuId = useId();
   const moreButton = useRef<HTMLButtonElement>(null);
 

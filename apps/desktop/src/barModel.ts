@@ -148,19 +148,31 @@ function voiceLine(call: CallState): string {
   return `Your mic: ${voice.mic ?? "system default"}${voice.muted ? " (muted)" : ""}`;
 }
 
+/**
+ * Errors first, then notices, each once. A line that another one says in full is left out: the
+ * engine's restart notice ("…switched to H.264.") arrives on its own and again inside the app's
+ * longer one ("…switched to H.264. Control was reset: …"), and only the longer one shows. Closing
+ * the longer one closes both.
+ */
 function noticesOf(home: HomeView, call: CallState, local: BarLocal): NoticeLine[] {
-  const lines: NoticeLine[] = [];
-  const add = (raw: string | null, tone: NoticeLine["tone"]) => {
+  const candidates: [string | null, NoticeLine["tone"]][] = [
+    [local.error, "bad"],
+    [call.error, "bad"],
+    [home.error, "bad"],
+    [call.notice, "plain"],
+    [home.notice, "plain"],
+  ];
+  const all = candidates.flatMap(([raw, tone]) => {
     const text = raw === null ? null : permissionLine(raw, home.needs);
-    if (text !== null && !local.dismissed.has(text) && !lines.some((l) => l.text === text)) {
-      lines.push({ text, tone });
+    return text === null ? [] : [{ text, tone }];
+  });
+  const lines: NoticeLine[] = [];
+  for (const line of all) {
+    const said = all.some((other) => other.text !== line.text && other.text.includes(line.text));
+    if (!said && !local.dismissed.has(line.text) && !lines.some((l) => l.text === line.text)) {
+      lines.push(line);
     }
-  };
-  add(local.error, "bad");
-  add(call.error, "bad");
-  add(home.error, "bad");
-  add(call.notice, "plain");
-  add(home.notice, "plain");
+  }
   return lines.slice(0, MAX_NOTICES);
 }
 

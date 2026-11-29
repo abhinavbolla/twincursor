@@ -219,6 +219,7 @@ export function Panel({ bridge, home, call, menuOpen = false, platform = MAC }: 
               ask={askToHost}
               paste={() => run(() => bridge.joinFromClipboard())}
               act={(op) => run(() => (op === "end" ? bridge.end() : bridge.cancelKnock()))}
+              copied={() => void bridge.noteAction("copy_link").catch(() => undefined)}
             />
           </div>
 
@@ -315,6 +316,8 @@ function Main(props: {
   ask: () => void;
   paste: () => void;
   act: (op: "end" | "cancel_knock") => void;
+  /** The link was copied, for the log. */
+  copied: () => void;
 }) {
   const main = props.main;
   if (main.kind === "join") {
@@ -411,16 +414,17 @@ function Main(props: {
           </button>
         )}
       </div>
-      {main.link !== null && <LinkRow link={main.link} />}
+      {main.link !== null && <LinkRow link={main.link} copied={props.copied} />}
     </div>
   );
 }
 
-function LinkRow({ link }: { link: string }) {
+function LinkRow({ link, copied: noted }: { link: string; copied: () => void }) {
   const [copied, setCopied] = useState(false);
   const timer = useRef<number | null>(null);
   const copy = async () => {
     if (await copyText(link)) {
+      noted();
       setCopied(true);
       if (timer.current !== null) {
         window.clearTimeout(timer.current);

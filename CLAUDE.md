@@ -85,6 +85,9 @@ Fill these in as code lands; keep them accurate.
   [--identity NAME]` (two viewers in one room need different identities). End to end, no
   windows: `bench/viewport-e2e.sh` (sizes for one and two viewers, a change mid-call, SSIM)
 - Input path: `tc-spike view --headless --measure-input` (reliable vs lossy data channels)
+- Delay figures in a call started like the app's: `bench/latency-e2e.sh` (headless, synthetic
+  picture; the guest's `stats` must carry a screen and an input round trip, lose them when the
+  sharer freezes, and no frame may carry a marker in its picture)
 - Voice latency without a mic: `tc-spike share --audio pattern` + `tc-spike view --headless
   --measure-audio` (marker tones; `bench/run-matrix.sh av-off av-on` compares the video with and
   without voice)

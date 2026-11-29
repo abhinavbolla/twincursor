@@ -69,6 +69,9 @@ export interface Bridge {
   end(): Promise<HomeView>;
   /** The home view on every change. Returns a function that stops listening. */
   onHome(f: (home: HomeView) => void): () => void;
+  /** Tells the app's log about a click only the window sees. Fixed words only: never what was
+   * copied. */
+  noteAction(what: NotedAction): Promise<void>;
   /** Quits the app (the panel's Quit TwinCursor). */
   quit(): Promise<void>;
   /** Opens the self-hosting guide in the browser. The address is fixed on the Rust side. */
@@ -76,6 +79,9 @@ export interface Bridge {
   /** What this platform can do: only a Mac shares (and so calls people). */
   platformInfo(): Promise<PlatformInfo>;
 }
+
+/** Clicks the window handles itself, which the app's log still records (`note_action`). */
+export type NotedAction = "copy_link" | "copy_numbers";
 
 export interface LoadedBridge {
   bridge: Bridge;
@@ -169,6 +175,7 @@ function tauriBridge(): Bridge {
       });
       return () => void stop.then((unlisten) => unlisten());
     },
+    noteAction: (what) => invoke<void>("note_action", { what }),
     quit: () => invoke<void>("quit"),
     openGuide: () => invoke<void>("open_self_hosting_guide"),
     platformInfo: () => invoke<unknown>("platform_info").then(platformAnswer),

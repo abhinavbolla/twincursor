@@ -404,23 +404,42 @@ The backend is a Supabase project, not a server of our own
 
 ## Measuring latency
 
-Built into `crates/media/src/{marker,latency}.rs`, `tc-spike` and `bench/run-matrix.sh`:
+Built into `crates/media/src/{marker,latency,clock}.rs`, the engine, `tc-spike` and
+`bench/run-matrix.sh`. It runs in every call, including those started from the app:
 1. The viewer sends a tick (lossy data packet) every 247 ms. The interval must not be a multiple
    of the frame time. At 250 ms (15 frames at 60 fps) every tick lands at the same point of the
    frame clock, so one run samples a single point of the real 14–33 ms spread and p50 jumps
-   between runs.
-2. The sharer stamps the latest tick id into outgoing frames as a black/white block marker in
-   the top-left of the luma plane (4 guard bits + a 20-bit id). It re-sends the last frame
-   immediately when a tick arrives.
-3. The viewer reads the marker after decoding. **RTT** = tick sent → marker frame presented
+   between runs. Each viewer counts from its own random start, because the sharer answers
+   whichever tick came last.
+2. The sharer puts the latest tick id into every outgoing frame's metadata (the packet trailer's
+   frame id, 6 bytes a frame) and re-sends the last frame immediately when a tick arrives. The
+   trailer is added after encoding and taken off before decoding, so it works the same for
+   H.264, HEVC and VP8 and for every decoder, hardware or software, and the picture is untouched.
+   With `--markers` (`tc-spike` paints by default) the sharer also paints the id into the
+   top-left of the luma plane as a black/white block marker, 384x64 pixels (4 guard bits + a
+   20-bit id), for snapshots and checks that need it in the pixels.
+3. The viewer reads the id after decoding. **RTT** = tick sent → frame carrying it presented
    (viewer clock only, so it's valid across machines).
-4. Each frame also carries the sharer's capture timestamp in the RTP packet trailer
-   (`PTF_USER_TIMESTAMP`). **One-way** = capture → presented. Valid on one machine or with
-   synced clocks.
-5. Every run logs p50/p95/max and writes JSON to `bench/results/`.
+4. Each frame also carries the sharer's capture timestamp in the trailer (`PTF_USER_TIMESTAMP`).
+   **One-way** = capture → presented. Between two machines the wall clocks can be a second or
+   more apart, so the viewer works out the offset from ping echoes the way NTP does: offset =
+   sharer's arrival time − midpoint of send and echo. Whatever the split between the legs, that
+   is off by at most half the round trip, so the ping with the shortest round trip in the last
+   30 s is used, and the figure is shown with that bound. Without an estimate there is no one-way
+   figure.
+5. A viewer pings the lossy data channel, the one pointer moves take, twice a second
+   (`--measure-input` pings all four streams ten times as often). That gives the **input round
+   trip** and the clock offset.
+6. Every figure covers the window it names and is absent when that window has no samples: the
+   HUD and the app's `stats` event use the last 5 s, the viewer's log the last 10 s, and the
+   results JSON the whole run. The JSON's `one_way_presented` is the raw figure, for runs on one
+   clock (one machine, the network lab); `report.clock` holds the offset at the end.
 
-Limitation: the marker is stamped after capture, so the app redraw and part of the capture
-delay aren't in RTT. A planned `--marker screen` mode fixes that.
+Limitation: the tick is attached after capture, so the app redraw and part of the capture
+delay aren't in RTT. On a static screen the frame that answers a tick is unchanged apart from a
+painted marker, so without `--markers` the encoder has almost nothing to encode; see
+docs/performance.md for what that changes. A planned `--marker screen` mode measures the whole
+path.
 
 Every media-path PR reports before and after numbers (`bench/run-matrix.sh`).
 

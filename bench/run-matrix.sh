@@ -37,6 +37,10 @@ CONFIGS=(
   "q-h264-1080-1500k|--capture pattern --codec h264 --resolution 1080 --bitrate-kbps 1500|--headless --measure-quality"
   "q-vp8-1080-1500k|--capture pattern --codec vp8 --resolution 1080 --bitrate-kbps 1500|--headless --measure-quality"
   "q-h264-1440-2500k|--capture pattern --codec h264 --resolution 1440 --bitrate-kbps 2500|--headless --measure-quality"
+  # The same without the marker painted into the picture: the round trip comes from the tick in
+  # the frame's metadata alone, as in a call started from the app. Compare with q-h264-1080 for
+  # what painting costs.
+  "q-h264-1080-nomarkers|--capture pattern --codec h264 --resolution 1080 --no-markers|--headless --measure-quality"
   "q-h264-1080-noadapt|--capture pattern --codec h264 --resolution 1080 --no-adapt|--headless --measure-quality"
   "q-h264-2160-4000k|--capture pattern --codec h264 --resolution 2160 --bitrate-kbps 4000|--headless --measure-quality"
   "q-h265-2160-4000k|--capture pattern --codec h265 --resolution 2160 --bitrate-kbps 4000|--headless --measure-quality"

@@ -1,4 +1,6 @@
-//! Sharer: publishes captured frames as a screen-share track and stamps latency markers.
+//! Sharer: publishes captured frames as a screen-share track, and tags each with the latest
+//! latency tick: in the frame's metadata always, and painted into the picture with
+//! `stamp_markers`.
 
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -27,6 +29,8 @@ use crate::{marker, wire};
 const IDLE_RESEND: Duration = Duration::from_millis(250);
 const NO_TICK: u32 = u32::MAX;
 const STATS_EVERY: Duration = Duration::from_secs(1);
+/// How long a viewer's reported figures count: it reports once a second.
+const VIEWER_FRESH: Duration = Duration::from_secs(3);
 /// How often a viewport change held back by the rate limit is looked at again.
 const VIEWPORT_CHECK_EVERY: Duration = Duration::from_millis(250);
 
@@ -45,6 +49,9 @@ pub struct ShareConfig {
     pub codec: VideoCodec,
     pub max_bitrate: u64,
     pub is_screencast: bool,
+    /// Also paint the latest tick into the top left of the picture (`crate::marker`), for
+    /// snapshots and checks that need it in the pixels. The tick always travels in the frame's
+    /// metadata, which leaves the picture alone.
     pub stamp_markers: bool,
     /// Poll WebRTC stats and send them to the viewer.
     pub net_stats: bool,
@@ -88,6 +95,24 @@ pub struct ShareStats {
     pub dropped: AtomicU64,
     /// Latest network stats of the publishing connection.
     pub net: Mutex<Option<NetSnapshot>>,
+    /// When a viewer last reported its figures, and its screen and input round trips (p50, ms).
+    pub viewer_figures: Mutex<Option<ViewerFigures>>,
+}
+
+/// When a viewer's figures arrived, and its screen and input round trips (p50, ms).
+pub type ViewerFigures = (Instant, Option<f64>, Option<f64>);
+
+impl ShareStats {
+    /// The screen and input round trips a viewer reported in the last few seconds; nothing if
+    /// no viewer has reported lately (one that left, or a call with no viewer).
+    pub fn viewer_rtts(&self, now: Instant) -> (Option<f64>, Option<f64>) {
+        match *self.viewer_figures.lock().unwrap() {
+            Some((at, screen, input)) if now.saturating_duration_since(at) <= VIEWER_FRESH => {
+                (screen, input)
+            }
+            _ => (None, None),
+        }
+    }
 }
 
 /// Hands frames and tick wake-ups to the send loop. It holds only the newest frame: when the
@@ -180,6 +205,8 @@ pub async fn run(
         ..Default::default()
     };
     options.frame_metadata_features.user_timestamp = true;
+    // The latest tick, so a viewer can time its round trip without a marker in the picture.
+    options.frame_metadata_features.frame_id = true;
     let mut publication = room
         .local_participant()
         .publish_track(LocalTrack::Video(track.clone()), options.clone())
@@ -410,6 +437,10 @@ pub async fn run(
                         }
                     } else if topic.as_deref() == Some(wire::STATS_TOPIC) {
                         viewer_net = wire::decode_stats(&payload);
+                        if let Some(v) = &viewer_net {
+                            *stats.viewer_figures.lock().unwrap() =
+                                Some((Instant::now(), v.screen_rtt_ms, v.input_rtt_ms));
+                        }
                     } else if topic.as_deref() == Some(wire::TICK_TOPIC) {
                         if let Some(id) = wire::decode_tick(&payload) {
                             latest_tick.store(id, Ordering::Relaxed);
@@ -622,9 +653,10 @@ fn send_loop(
             wall_clock_us()
         };
         let timestamp_us = start.elapsed().as_micros() as i64;
+        let meta = metadata(captured_at_us, tick);
         match buffer {
-            FrameBuffer::Nv12(b) => send(source, &*b, timestamp_us, captured_at_us),
-            FrameBuffer::I420(b) => send(source, &*b, timestamp_us, captured_at_us),
+            FrameBuffer::Nv12(b) => send(source, &*b, timestamp_us, meta),
+            FrameBuffer::I420(b) => send(source, &*b, timestamp_us, meta),
         }
         let counter = if fresh { &stats.sent } else { &stats.resent };
         counter.fetch_add(1, Ordering::Relaxed);
@@ -674,20 +706,28 @@ impl Pacer {
     }
 }
 
+/// What travels with a frame in its packet trailer: when it was captured, and the latest tick
+/// (if any viewer has sent one). The trailer is added after encoding and taken off before
+/// decoding, so it works the same for every codec and decoder; the tick adds 6 bytes a frame.
+fn metadata(captured_at_us: u64, tick: u32) -> FrameMetadata {
+    FrameMetadata {
+        user_timestamp: Some(captured_at_us),
+        // 0 is "no id" to the trailer; viewers never send it.
+        frame_id: (tick != NO_TICK && tick != 0).then_some(tick),
+        user_data: None,
+    }
+}
+
 fn send<T: AsRef<dyn VideoBuffer>>(
     source: &NativeVideoSource,
     buffer: T,
     timestamp_us: i64,
-    captured_at_us: u64,
+    meta: FrameMetadata,
 ) {
     source.capture_frame(&VideoFrame {
         rotation: VideoRotation::VideoRotation0,
         timestamp_us,
-        frame_metadata: Some(FrameMetadata {
-            user_timestamp: Some(captured_at_us),
-            frame_id: None,
-            user_data: None,
-        }),
+        frame_metadata: Some(meta),
         buffer,
     });
 }
@@ -798,6 +838,31 @@ mod tests {
         assert_eq!(codec_factor(VideoCodec::VP8), 2.0);
         assert_eq!(codec_factor(VideoCodec::VP9), 2.0);
         assert_eq!(codec_factor(VideoCodec::AV1), 2.0);
+    }
+
+    #[test]
+    fn a_viewers_figures_go_stale() {
+        let stats = ShareStats::default();
+        let t = Instant::now();
+        assert_eq!(stats.viewer_rtts(t), (None, None));
+        *stats.viewer_figures.lock().unwrap() = Some((t, Some(31.0), Some(12.0)));
+        assert_eq!(
+            stats.viewer_rtts(t + Duration::from_secs(1)),
+            (Some(31.0), Some(12.0))
+        );
+        assert_eq!(stats.viewer_rtts(t + Duration::from_secs(4)), (None, None));
+    }
+
+    #[test]
+    fn every_frame_carries_the_latest_tick_in_its_metadata() {
+        let m = metadata(42, 7);
+        assert_eq!((m.user_timestamp, m.frame_id), (Some(42), Some(7)));
+        assert_eq!(
+            metadata(42, NO_TICK).frame_id,
+            None,
+            "no viewer has ticked yet"
+        );
+        assert_eq!(metadata(42, 0).frame_id, None);
     }
 
     fn frame(id: u64) -> Frame {
