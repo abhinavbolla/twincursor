@@ -17,6 +17,7 @@
 mod accounts;
 mod applog;
 mod backend;
+mod calllog;
 mod calls;
 mod engine;
 mod link;
@@ -38,10 +39,12 @@ use serde_json::Value;
 use tauri::{AppHandle, Emitter, Manager, RunEvent, WebviewWindow};
 
 use accounts::{AccountShell, AccountView};
+use calllog::{acted, action, Action};
 use calls::{Calls, HomeView, Options, Setup};
 use engine::{Output, Quality, Sink, TestHooks};
 use seams::{
-    EnginePermits, MemoryClipboard, RealEngines, ScriptPermits, SystemClipboard, SystemClock,
+    EnginePermits, FileMemory, MemoryClipboard, MemoryNotes, PermitMemory, RealEngines,
+    ScriptPermits, SystemClipboard, SystemClock,
 };
 use surfaces::Hold;
 use windows::{HeldPermits, Windows};
@@ -59,6 +62,19 @@ struct EngineInfo {
     error: Option<String>,
     in_bundle: bool,
     app_pid: u32,
+}
+
+/// What the permission flows remember across launches of one build: `permissions.json` in the
+/// app's config folder, or memory only if there is no such folder.
+fn permit_memory(app: &AppHandle) -> Arc<dyn PermitMemory> {
+    let build = seams::build_stamp();
+    match app.path().app_config_dir() {
+        Ok(dir) => Arc::new(FileMemory {
+            path: dir.join("permissions.json"),
+            build,
+        }),
+        Err(_) => Arc::new(MemoryNotes::new(&build)),
+    }
 }
 
 fn settings_path(app: &AppHandle) -> Result<PathBuf, String> {
@@ -102,6 +118,7 @@ fn hide_panel(windows: tauri::State<'_, Windows>) {
 /// Quit TwinCursor (the panel's menu): any call is ended or left properly first.
 #[tauri::command]
 fn quit(windows: tauri::State<'_, Windows>) {
+    action(Action::Quit);
     windows.quit();
 }
 
@@ -110,12 +127,22 @@ fn quit(windows: tauri::State<'_, Windows>) {
 /// comes within a second of that request being shown.
 #[tauri::command]
 async fn send_command(calls: tauri::State<'_, Calls>, command: ipc::Command) -> Result<(), String> {
-    calls.send_command(&command).await
+    let what = Action::of_command(&command);
+    action(what);
+    acted(what, calls.send_command(&command).await)
 }
 
 #[tauri::command]
 fn leave_call(calls: tauri::State<'_, Calls>) {
+    action(Action::Leave);
     calls.leave_engine();
+}
+
+/// Something done in a window that only the window sees (Copy link, Copy numbers), so the log
+/// has it. Only these fixed words; nothing the window copied.
+#[tauri::command]
+fn note_action(what: calllog::WindowAction) {
+    action(what.into());
 }
 
 #[tauri::command]
@@ -131,23 +158,27 @@ fn call_snapshot(calls: tauri::State<'_, Calls>) -> Vec<Output> {
 
 #[tauri::command]
 async fn share(calls: tauri::State<'_, Calls>) -> Result<HomeView, String> {
-    calls.share().await
+    action(Action::Share);
+    acted(Action::Share, calls.share().await)
 }
 
 /// Paste link: the app reads the clipboard itself; the window gets only the outcome.
 #[tauri::command]
 async fn join_from_clipboard(calls: tauri::State<'_, Calls>) -> Result<HomeView, String> {
-    calls.join_from_clipboard().await
+    action(Action::PasteLink);
+    acted(Action::PasteLink, calls.join_from_clipboard().await)
 }
 
 #[tauri::command]
 async fn join_link(calls: tauri::State<'_, Calls>, text: String) -> Result<HomeView, String> {
-    calls.join_link(&text).await
+    action(Action::JoinTypedLink);
+    acted(Action::JoinTypedLink, calls.join_link(&text).await)
 }
 
 #[tauri::command]
 async fn cancel_knock(calls: tauri::State<'_, Calls>) -> Result<HomeView, String> {
-    calls.cancel_knock().await
+    action(Action::CancelWaiting);
+    acted(Action::CancelWaiting, calls.cancel_knock().await)
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -157,7 +188,13 @@ async fn answer_knock(
     let_in: bool,
     control: bool,
 ) -> Result<HomeView, String> {
-    calls.answer_knock(&user_id, let_in, control).await
+    let what = match (let_in, control) {
+        (true, true) => Action::LetInWithControl,
+        (true, false) => Action::LetIn,
+        (false, _) => Action::TurnAway,
+    };
+    action(what);
+    acted(what, calls.answer_knock(&user_id, let_in, control).await)
 }
 
 #[tauri::command]
@@ -165,13 +202,15 @@ async fn give_control(
     calls: tauri::State<'_, Calls>,
     identity: String,
 ) -> Result<HomeView, String> {
-    calls.give_control(&identity).await
+    action(Action::GiveControl);
+    acted(Action::GiveControl, calls.give_control(&identity).await)
 }
 
 /// Give control to the guest the view says is owed it, once Accessibility is on.
 #[tauri::command]
 async fn give_owed_control(calls: tauri::State<'_, Calls>) -> Result<HomeView, String> {
-    calls.give_owed_control().await
+    action(Action::GiveOwedControl);
+    acted(Action::GiveOwedControl, calls.give_owed_control().await)
 }
 
 /// Reset and ask again: clears TwinCursor's own entry for one permission in macOS's list and
@@ -181,12 +220,15 @@ async fn reset_permission(
     calls: tauri::State<'_, Calls>,
     which: seams::Permission,
 ) -> Result<HomeView, String> {
-    calls.reset_permission(which).await
+    let what = Action::ResetAndAskAgain(which.word());
+    action(what);
+    acted(what, calls.reset_permission(which).await)
 }
 
 #[tauri::command(rename_all = "snake_case")]
 async fn ring(calls: tauri::State<'_, Calls>, user_id: String) -> Result<HomeView, String> {
-    calls.ring(&user_id).await
+    action(Action::Ring);
+    acted(Action::Ring, calls.ring(&user_id).await)
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -195,18 +237,31 @@ async fn answer_ring(
     call_id: String,
     accept: bool,
 ) -> Result<HomeView, String> {
-    calls.answer_ring(&call_id, accept).await
+    let what = if accept {
+        Action::AcceptRing
+    } else {
+        Action::DeclineRing
+    };
+    action(what);
+    acted(what, calls.answer_ring(&call_id, accept).await)
 }
 
 /// Ask to be invited, on a server where this person may not start calls.
 #[tauri::command]
 async fn ask_to_host(calls: tauri::State<'_, Calls>) -> Result<HomeView, String> {
-    calls.ask_to_host().await
+    action(Action::AskToHost);
+    acted(Action::AskToHost, calls.ask_to_host().await)
 }
 
 #[tauri::command]
 async fn end(calls: tauri::State<'_, Calls>) -> Result<HomeView, String> {
-    calls.end().await
+    let what = match calls.home().stage {
+        calls::StageView::Hosting { .. } => Action::StopSharing,
+        calls::StageView::Knocking { .. } => Action::CancelWaiting,
+        _ => Action::Leave,
+    };
+    action(what);
+    acted(what, calls.end().await)
 }
 
 /// `tc-engine permissions`, in a fresh process each time: macOS applies a new grant only to
@@ -237,7 +292,13 @@ async fn permissions(request: bool) -> Result<Value, String> {
 /// Opens the System Settings privacy pane for one permission (macOS; elsewhere a sentence).
 #[tauri::command]
 fn open_settings_pane(calls: tauri::State<'_, Calls>, pane: platform::Pane) -> Result<(), String> {
-    platform::open_settings_pane(pane)?;
+    let what = Action::OpenSettings(match pane {
+        platform::Pane::ScreenRecording => "screen_recording",
+        platform::Pane::Accessibility => "accessibility",
+        platform::Pane::Microphone => "microphone",
+    });
+    action(what);
+    acted(what, platform::open_settings_pane(pane))?;
     let which = match pane {
         platform::Pane::ScreenRecording => Some(seams::Permission::ScreenRecording),
         platform::Pane::Accessibility => Some(seams::Permission::Accessibility),
@@ -286,8 +347,12 @@ async fn sign_in(
     calls: tauri::State<'_, Calls>,
     windows: tauri::State<'_, Windows>,
 ) -> Result<AccountView, String> {
+    action(Action::SignIn);
     windows.hold(Hold::SignIn);
-    let view = account.sign_in(accounts::open_browser).await;
+    let view = acted(
+        Action::SignIn,
+        account.sign_in(accounts::open_browser).await,
+    );
     windows.release(Hold::SignIn);
     calls.refresh().await;
     view
@@ -295,6 +360,7 @@ async fn sign_in(
 
 #[tauri::command]
 fn cancel_sign_in(account: tauri::State<'_, Arc<AccountShell>>) {
+    action(Action::CancelSignIn);
     account.cancel_sign_in();
 }
 
@@ -304,10 +370,11 @@ async fn sign_out(
     account: tauri::State<'_, Arc<AccountShell>>,
     calls: tauri::State<'_, Calls>,
 ) -> Result<AccountView, String> {
+    action(Action::SignOut);
     if calls.busy() {
         let _ = calls.end().await;
     }
-    let view = account.sign_out().await;
+    let view = acted(Action::SignOut, account.sign_out().await);
     calls.refresh().await;
     view
 }
@@ -389,11 +456,16 @@ fn log_engine(output: &Output) {
         Output::Log { line } => applog::line(format!("engine| {line}")),
         Output::Event { event } => {
             let kind = event["event"].as_str().unwrap_or("");
-            if matches!(kind, "hello" | "connection" | "ended" | "error" | "control") {
+            if matches!(
+                kind,
+                "hello" | "connection" | "ended" | "error" | "control" | "revoked"
+            ) {
                 applog::line(format!("engine event: {event}"));
             }
         }
     }
+    // How control ended, the voice muted, and the numbers every 10 s.
+    calllog::output(output);
 }
 
 /// The call flows, wired to the windows (and, in script mode, to the report).
@@ -455,6 +527,7 @@ fn make_calls(
             }),
             clipboard: Arc::new(MemoryClipboard::default()),
             permits: Arc::new(ScriptPermits),
+            memory: Arc::new(MemoryNotes::new("script")),
             clock: Arc::new(SystemClock),
             options: Options {
                 quality: run.script.quality(),
@@ -476,6 +549,7 @@ fn make_calls(
                 inner: EnginePermits,
                 windows: windows.clone(),
             }),
+            memory: permit_memory(app),
             clock: Arc::new(SystemClock),
             options: Options {
                 quality: Quality::K4,
@@ -642,6 +716,7 @@ fn main() {
             quit,
             send_command,
             leave_call,
+            note_action,
             permissions,
             open_settings_pane,
             platform_info,

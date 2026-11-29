@@ -854,6 +854,7 @@ export function createMock(params: URLSearchParams): LoadedBridge {
     },
     end: () => calls.end(),
     onHome: (f) => calls.on(f),
+    noteAction: () => Promise.resolve(),
     quit: () => {
       console.info("(mock) would quit TwinCursor");
       return Promise.resolve();

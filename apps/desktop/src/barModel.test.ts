@@ -235,6 +235,20 @@ describe("the bar's sections", () => {
     ]);
   });
 
+  it("shows the switch to H.264 once, in the app's longer words, when both arrive", () => {
+    const long =
+      "Kim Lee's computer can't decode HEVC; switched to H.264. Control was reset: anyone you gave it to has to be given it again.";
+    expect(bar("notice-restart").notices).toEqual([{ text: long, tone: "plain" }]);
+    // Closing the longer line doesn't bring the shorter one back.
+    expect(bar("notice-restart", { dismissed: new Set([long]), error: null }).notices).toEqual([]);
+  });
+
+  it("offers the reset at once after a relaunch, beside Open Settings", () => {
+    const m = bar("needs-relaunch");
+    expect(m.needsAccessibility && m.stuck).toBe(true);
+    expect(m.notices).toEqual([]);
+  });
+
   it("has the link, the numbers, a Give control row per guest and the mic in its menu", () => {
     const menu = bar("menu").menu;
     expect(menu.link).toBe("twincursor://call/0123456789abcdef0123456789abcdef");

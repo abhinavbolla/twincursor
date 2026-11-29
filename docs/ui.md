@@ -99,7 +99,7 @@ The same two windows, with Windows' conventions (`native.rs`, `surfaces.rs`):
 | Sharing | "You're sharing your screen" with **Stop sharing**, the call link with **Copy link**; Call rings people into the call, and rows say "Ringing…" or "In the call"; a ring that went unanswered or was declined says "No answer" or "Declined" (muted) for 10 s after the panel first sees it, then the row shows **Call** again (`ringOutcomes.ts`) |
 | Knocking | "Waiting for **Alex** to let you in…" with **Cancel** |
 | In a call | "In **Alex**'s call" with **Leave** |
-| Needs Screen Recording | "TwinCursor needs Screen Recording to share your screen." with **Open Settings**. Still refused after macOS was asked and you went to System Settings or tried again: "macOS still says no. If TwinCursor is already on in the list, it may be the switch from an older copy." with **Open Settings** and **Reset and ask again** |
+| Needs Screen Recording | "TwinCursor needs Screen Recording to share your screen." with **Open Settings**. Still refused after macOS was asked and you went to System Settings or tried again (also in an earlier launch of the same build, so the first Share after macOS reopens the app has it), or at the first ask when an older build had it: "macOS still says no. If TwinCursor is already on in the list, it may be the switch from an older copy." with **Open Settings** and **Reset and ask again** |
 | Error, notice | One line each, closable; an error in the bad colour and stays until closed, a notice goes after 6 s (paused under the pointer) |
 | Server problem | A muted line pinned to the bottom |
 
@@ -127,8 +127,10 @@ row's one button, **Mute**, **More**, and **Stop** (sharer) or **Leave** (guest)
 
 While anyone is in control, the row drops the faces and More so the line, the hotkey and the
 button fit. Names in the row are first names. Buttons keep their size and the line gives way,
-but a name is never cut below about six characters: before that, the row drops the faces, then
-the keycaps (`fit.ts`; Take back's tooltip still names ⌃⌥⌘R).
+but the faces go before a name is cut at all, and a name is never cut below about six characters
+while there are keycaps to drop (`fit.ts`; Take back's tooltip still names ⌃⌥⌘R). WebKit cuts
+text that is a fraction of a point too wide, so a seven-letter name in "… can take control" with
+its faces showed five letters and "…" until the faces made way.
 
 Sections under the row:
 
@@ -146,7 +148,8 @@ Sections under the row:
   often, stopping after ten minutes until the next click), so it goes by itself once
   Accessibility is on.
 - **Still refused**: once macOS was asked and you went to System Settings (Open Settings) or
-  tried again, and macOS still says no: "macOS still says no. If TwinCursor is already on in the
+  tried again, in this launch or an earlier one of the same build, or at the first ask when an
+  older build had Accessibility, and macOS still says no: "macOS still says no. If TwinCursor is already on in the
   list, it may be the switch from an older copy." **Open Settings** (quiet) and **Reset and ask
   again**, which clears TwinCursor's own entry in the Accessibility list and asks macOS again.
 - **Accessibility is on**: after Let in with control or Give control found it missing and it is
@@ -156,7 +159,9 @@ Sections under the row:
 - **Share again**: if the running share's engine still can't inject although the app's own check
   says Accessibility is on, the error reads "macOS says Accessibility is on, but this share can't
   use it yet. Stop and share again for it to take effect."
-- **Notices**: errors first, then notices; at most two, each closable. A notice goes away by
+- **Notices**: errors first, then notices; at most two, each closable. A line another one says
+  in full shows once, as the longer one: the switch to H.264 arrives from the engine and again
+  from the app with "Control was reset…" added. A notice goes away by
   itself after 6 s, paused while the pointer is over it; an error stays until closed
   (`notices.ts`).
 - **Menu** (More; closes on a second click or Escape): the call link and **Copy link**, the

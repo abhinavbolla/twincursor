@@ -10,7 +10,7 @@ use serde_json::{json, Value};
 
 use super::*;
 use crate::engine::Codec;
-use crate::seams::{ManualClock, MemoryClipboard};
+use crate::seams::{ManualClock, MemoryClipboard, MemoryNotes};
 
 const KEY: &str = "public-anon-key";
 const ME: &str = "00000000-0000-4000-8000-00000000000a";
@@ -326,6 +326,11 @@ async fn world(signed_in: bool) -> World {
 
 /// A world on a platform that can share (macOS) or can't (Windows, a guest only).
 async fn world_on(signed_in: bool, can_share: bool) -> World {
+    world_with(signed_in, can_share, Arc::new(MemoryNotes::new("build-1"))).await
+}
+
+/// A world whose app remembers what `memory` holds, as after a relaunch.
+async fn world_with(signed_in: bool, can_share: bool, memory: Arc<MemoryNotes>) -> World {
     let knobs = Arc::new(Mutex::new(Knobs::default()));
     let fake = {
         let knobs = knobs.clone();
@@ -361,6 +366,7 @@ async fn world_on(signed_in: bool, can_share: bool) -> World {
         engines: engines.clone(),
         clipboard: clipboard.clone(),
         permits: permits.clone(),
+        memory: memory.clone(),
         clock: clock.clone(),
         options: Options {
             quality: Quality::K4,
@@ -1455,6 +1461,104 @@ async fn sent_to_system_settings_and_still_refused_at_a_recheck_is_stuck() {
     assert!(!view.stuck && view.needs.is_none());
     assert_eq!(view.notice, None);
     assert_eq!(w.permits.requests(), [Permission::ScreenRecording]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn after_a_relaunch_the_first_share_offers_the_reset_without_asking_macos_again() {
+    // 27 Nov: asked, Open Settings, then macOS quit and reopened the app. The new launch had
+    // forgotten both, asked macOS again and showed only Open Settings until a second click.
+    let memory = Arc::new(MemoryNotes::new("build-1"));
+    {
+        let w = world_with(true, true, memory.clone()).await;
+        w.permits.without(Permission::ScreenRecording);
+        assert_eq!(w.calls.share().await.unwrap_err(), NEEDS_SCREEN_RECORDING);
+        assert!(!w.calls.home().stuck, "a first ask by a first build");
+        w.calls.opened_settings(Permission::ScreenRecording);
+        assert_eq!(w.permits.requests(), [Permission::ScreenRecording]);
+    }
+    let w = world_with(true, true, memory.clone()).await;
+    w.permits.without(Permission::ScreenRecording);
+    assert_eq!(w.calls.share().await.unwrap_err(), NEEDS_SCREEN_RECORDING);
+    let view = w.calls.home();
+    assert!(
+        view.stuck,
+        "the first click after the relaunch offers the reset"
+    );
+    assert_eq!(view.needs, Some(Permission::ScreenRecording));
+    assert!(
+        w.permits.requests().is_empty(),
+        "macOS isn't asked again by the same build: no second prompt"
+    );
+    assert!(
+        w.permits.resets.lock().unwrap().is_empty(),
+        "the reset is only ever the person's click"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_build_refused_what_an_older_one_had_offers_the_reset_after_one_ask() {
+    let memory = Arc::new(MemoryNotes::new("build-1"));
+    {
+        // The older build had Screen Recording.
+        let w = world_with(true, true, memory.clone()).await;
+        w.calls.share().await.unwrap();
+        w.calls.end().await.unwrap();
+    }
+    assert_eq!(
+        memory.load().granted_to,
+        [crate::seams::GrantedTo {
+            permission: Permission::ScreenRecording,
+            build: "build-1".into()
+        }]
+    );
+    // A new build: macOS sees a new app, and the "on" switch is the older copy's.
+    *memory.build.lock().unwrap() = "build-2".into();
+    let w = world_with(true, true, memory.clone()).await;
+    w.permits.without(Permission::ScreenRecording);
+    assert_eq!(w.calls.share().await.unwrap_err(), NEEDS_SCREEN_RECORDING);
+    let view = w.calls.home();
+    assert!(view.stuck, "offered at once: an older copy had it");
+    assert_eq!(w.permits.requests(), [Permission::ScreenRecording]);
+    assert!(w.permits.resets.lock().unwrap().is_empty());
+
+    // The reset clears the older copy's entry; granted then, it is this build's.
+    w.calls
+        .reset_permission(Permission::ScreenRecording)
+        .await
+        .unwrap();
+    assert!(memory.load().granted_to.is_empty());
+    w.permits.grant_all();
+    w.calls.recheck().await;
+    assert_eq!(
+        memory.load().granted_to,
+        [crate::seams::GrantedTo {
+            permission: Permission::ScreenRecording,
+            build: "build-2".into()
+        }]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_first_time_refusal_and_a_new_build_start_with_open_settings_only() {
+    let memory = Arc::new(MemoryNotes::new("build-1"));
+    {
+        let w = world_with(true, true, memory.clone()).await;
+        w.permits.without(Permission::ScreenRecording);
+        assert_eq!(w.calls.share().await.unwrap_err(), NEEDS_SCREEN_RECORDING);
+        assert!(
+            !w.calls.home().stuck,
+            "nobody ever had it: just Open Settings"
+        );
+    }
+    // What one build asked isn't carried to the next: it is a new app to macOS.
+    *memory.build.lock().unwrap() = "build-2".into();
+    let w = world_with(true, true, memory.clone()).await;
+    w.permits.without(Permission::ScreenRecording);
+    assert_eq!(w.calls.share().await.unwrap_err(), NEEDS_SCREEN_RECORDING);
+    assert!(!w.calls.home().stuck);
+    assert_eq!(w.permits.requests(), [Permission::ScreenRecording]);
+    assert_eq!(memory.load().build, "build-2");
+    assert_eq!(memory.load().asked, [Permission::ScreenRecording]);
 }
 
 #[test]

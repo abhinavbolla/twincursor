@@ -1,7 +1,8 @@
 //! The app's log file, so a run on someone else's computer says what happened: start-up, where
 //! the engine is, whether a backend is set up (its host only), the windows, sign-in's steps,
 //! the engine's start, exit and log lines, every permission check, request and reset with its
-//! answer, and errors. Never a token, a pass, a call link or clipboard text: what is written
+//! answer, every click that reaches the app from its windows, how control ended, and a call's
+//! numbers every 10 s (`calllog.rs`), and errors. Never a token, a pass, a call link or clipboard text: what is written
 //! here is only what the lines below choose to write.
 //!
 //! It is `~/Library/Logs/TwinCursor/twincursor.log` on macOS and

@@ -32,6 +32,9 @@ export const PRIYA = person("u4", "Priya Natarajan", "priya");
 /** Forty characters: the longest name the surfaces are checked with. */
 export const LONG = person("u5", "Bartholomew Montgomery-Fitzgerald Junior", "bartholomew-montgomery");
 
+/** An eight-letter first name that WebKit cut to "Rosal…" in a trusted row with its faces. */
+export const ROSALIND = person("u14", "Rosalind Okafor", "rokafor");
+
 /** Someone without a GitHub handle. */
 export const DEV = person("u13", "Dev Patel", null);
 
@@ -235,6 +238,15 @@ export const SCENARIOS: readonly Scenario[] = [
     "Screen Recording still refused after asking and opening System Settings",
     homeView({ needs: "screen_recording", stuck: true }),
   ),
+  panel(
+    "needs-relaunch",
+    "After macOS reopened the app: the first Share already offers Reset and ask again",
+    homeView({
+      needs: "screen_recording",
+      stuck: true,
+      error: "TwinCursor needs Screen Recording to share your screen. Turn it on in System Settings, then try again.",
+    }),
+  ),
   panel("starting", "Share was clicked", homeView({ stage: { kind: "starting" } })),
   panel(
     "hosting",
@@ -304,6 +316,17 @@ export const SCENARIOS: readonly Scenario[] = [
     withSam(),
   ),
   bar(
+    "needs-relaunch",
+    "After a relaunch, the first Give control already offers Reset and ask again",
+    hosting({
+      members: admitted(SAM),
+      needs: "accessibility",
+      stuck: true,
+      error: "TwinCursor needs Accessibility to give control. Turn it on in System Settings, then try again.",
+    }),
+    withSam(),
+  ),
+  bar(
     "owed",
     "Accessibility turned on: Give control to Sam, not armed yet",
     hosting({ members: admitted(SAM), owed: { identity: guestIdentity(SAM), name: SAM.name, armed: false } }),
@@ -341,6 +364,23 @@ export const SCENARIOS: readonly Scenario[] = [
       out.stats("share", "h264"),
     ],
   ),
+  bar(
+    "notice-restart",
+    "Switched to H.264: the engine's notice and the app's longer one show once",
+    hosting({
+      members: admitted(SAM, KIM),
+      notice:
+        "Kim Lee's computer can't decode HEVC; switched to H.264. Control was reset: anyone you gave it to has to be given it again.",
+    }),
+    [
+      ...boot("share", "h265"),
+      out.participants([SAM_IN, KIM_IN]),
+      out.restarting("h264", "Kim Lee's computer can't decode HEVC; switched to H.264."),
+      ...boot("share", "h264"),
+      out.participants([SAM_IN, KIM_IN]),
+      out.stats("share", "h264"),
+    ],
+  ),
   bar("g-knocking", "Guest: waiting to be let in", guestHome({ kind: "knocking", host: ALEX }), []),
   bar("g-watching", "Guest: watching Alex's screen", guestHome({ kind: "joined", host: ALEX }), watching()),
   bar(
@@ -366,6 +406,12 @@ export const SCENARIOS: readonly Scenario[] = [
       out.participants([asGuest(LONG), SAM_IN, KIM_IN, asGuest(PRIYA)]),
       out.control("none", null, [peer(asGuest(LONG))]),
     ],
+  ),
+  bar(
+    "name-trusted",
+    "An eight-letter first name, trusted: the faces go so it shows whole",
+    hosting({ members: admitted(ROSALIND) }),
+    [...boot("share"), out.participants([asGuest(ROSALIND)]), out.control("none", null, [peer(asGuest(ROSALIND))])],
   ),
   bar(
     "long-controlling",
