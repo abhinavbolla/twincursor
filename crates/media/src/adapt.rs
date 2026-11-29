@@ -14,10 +14,10 @@
 //! It steps down after 3 s of trouble and back up after a stretch of calm with headroom. It's a
 //! pure state machine fed once a second, so it's tested on traces.
 //!
-//! The budget it judges the network by is the bandwidth estimate, capped by the encoder's max
-//! bitrate, not the encoder's target, which is libwebrtc's allocation to the encoder and need
-//! not match the estimate. Bandwidth signals also wait for someone to watch and for the
-//! estimate to ramp up after publishing.
+//! It judges the network by the bandwidth estimate, capped by the encoder's max bitrate, and by
+//! the encoder's target only while the encoder fills it: a target well under what the encoder
+//! could spend means little to send (a static screen), not little bandwidth. Bandwidth signals
+//! also wait for someone to watch and for the estimate to ramp up after publishing.
 
 use crate::capture::{capped, Tier};
 use crate::netstats::{Limit, NetSnapshot};
@@ -53,6 +53,8 @@ const VIEWER_FREEZES: u32 = 2;
 const RAMP_S: f64 = 10.0;
 /// During the ramp, an estimate under this share of its peak so far has really dropped.
 const RAMP_DROP_SHARE: f64 = 0.7;
+/// Sending at least this share of the encoder's target means the target is what limits it.
+const TARGET_FILLED: f64 = 0.85;
 
 /// A resolution tier and frame-rate cap.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -276,15 +278,24 @@ impl Adapter {
     ) -> Option<Change> {
         let send = own.send.as_ref()?;
         // What the network allows: the bandwidth estimate, within the encoder's max bitrate.
-        // Not the encoder's target: min(target, estimate) once read 0.6 Mbps in a real call
-        // while the guest saw a 5.3–5.9 Mbps estimate, no limit and no loss, and halved the
-        // frame rate for 32 s. Without an estimate, the target is all there is.
+        // The encoder's target alone isn't: min(target, estimate) once read 0.6 Mbps in a real
+        // call while the guest saw a 5.3–5.9 Mbps estimate, no limit and no loss, and halved
+        // the frame rate for 32 s. Without an estimate, the target is all there is.
         let estimate = match own.bwe_kbps {
             Some(bwe) => bwe,
             None if send.target_kbps > 0.0 => send.target_kbps,
             None => return None,
         };
-        let budget = estimate.min(self.max_kbps);
+        let available = estimate.min(self.max_kbps);
+        // What the encoder may spend: its target, within that.
+        let budget = match send.target_kbps {
+            target if target > 0.0 => target.min(available),
+            _ => available,
+        };
+        // A target the encoder fills is a real limit on the picture (in the lab's congested
+        // profiles it falls to half the estimate, and the estimate lags). One it doesn't fill
+        // says only that there is little to send.
+        let filled = send.target_kbps > 0.0 && send.kbps >= send.target_kbps * TARGET_FILLED;
         // Bandwidth signals count once someone watches and the estimate has had time to ramp
         // up after publishing, unless it already fell well below where it got to, or the max
         // bitrate is what limits the budget (a ramp can't lift that).
@@ -308,10 +319,11 @@ impl Adapter {
         let mut step_to = (self.at + 1..self.ladder.len())
             .find(|&i| self.sent(i) != now)
             .unwrap_or(self.ladder.len() - 1);
-        let severe = network && budget < floor * SEVERE_SHARE;
+        let short = if filled { budget } else { available } < floor * FLOOR_TOLERANCE;
+        let severe = network && short && budget < floor * SEVERE_SHARE;
         let trouble = if send.limit == Limit::Cpu {
             Some("encoder is CPU-limited".to_owned())
-        } else if network && budget < floor * FLOOR_TOLERANCE {
+        } else if network && short {
             step_to = (self.at + 1..self.ladder.len())
                 .find(|&i| fits(i))
                 .unwrap_or(self.ladder.len() - 1);
@@ -353,9 +365,8 @@ impl Adapter {
         };
         let viewer_clean = recv.is_none_or(|r| r.loss_pct < 1.0 && r.freezes == 0);
         let needed = self.floor(up) * UP_HEADROOM;
-        // The same budget as for stepping down, so a max bitrate below the estimate (the
-        // viewer-downlink cap, or a low setting) doesn't step up into a level it can't carry.
-        let available = budget;
+        // The estimate within the max bitrate, so a cap below the estimate (the viewer-downlink
+        // cap, or a low setting) doesn't step up into a level it can't carry.
         if !(available >= needed && viewer_clean && send.limit == Limit::None) {
             self.calm_since = None;
             return None;
@@ -489,6 +500,12 @@ mod tests {
             }),
             ..Default::default()
         }
+    }
+
+    /// The same, with the encoder sending `kbps`.
+    fn sending(mut snap: NetSnapshot, kbps: f64) -> NetSnapshot {
+        snap.send.as_mut().unwrap().kbps = kbps;
+        snap
     }
 
     fn good() -> NetSnapshot {
@@ -876,7 +893,7 @@ mod tests {
     #[test]
     fn a_low_target_with_estimate_headroom_is_not_trouble() {
         let mut a = low_target_call();
-        let idle = own(600.0, 5600.0, 24.0, Limit::None);
+        let idle = sending(own(600.0, 5600.0, 24.0, Limit::None), 350.0);
         assert!(run(&mut a, 0, 120, &idle, Some(&viewer(0.0, 0))).is_empty());
         assert_eq!(a.level(), l(Tier::P2160, 60));
     }
@@ -905,6 +922,30 @@ mod tests {
         let mut a = low_target_call();
         let cpu = own(600.0, 5600.0, 24.0, Limit::Cpu);
         assert_eq!(run(&mut a, 0, 4, &cpu, None), vec![(3, l(Tier::P2160, 30))]);
+    }
+
+    #[test]
+    fn a_filled_target_under_the_floor_still_counts() {
+        // The lab's 3 Mbit sharer uplink (VP8): the estimate says 2.5 Mbps, but the encoder's
+        // target has fallen to 1.6 and it sends all of that. Stepping down, as before.
+        let mut a = adapter(Tier::P1080, 60, 2.0);
+        let squeezed = sending(own(1600.0, 2500.0, 8.0, Limit::None), 1550.0);
+        assert_eq!(
+            run(&mut a, 0, 4, &squeezed, Some(&viewer(0.0, 1))),
+            vec![(3, l(Tier::P1080, 30))]
+        );
+    }
+
+    #[test]
+    fn a_drop_jumps_as_far_as_the_target_says() {
+        // The lab's drop to 1.5 Mbit (VP8): one second later the estimate reads 1.2 Mbps and
+        // lags; the target, 0.4, is what the encoder gets. Severe, so 1 s, to what 0.4 carries.
+        let mut a = adapter(Tier::P1080, 60, 2.0);
+        let dropped = sending(own(396.0, 1205.0, 4.0, Limit::None), 400.0);
+        assert_eq!(
+            run(&mut a, 0, 3, &dropped, Some(&viewer(0.0, 0))),
+            vec![(1, l(Tier::P720, 15))]
+        );
     }
 
     /// The first seconds after publishing, as on 27 November at 15:21:00Z: the estimate ramps
