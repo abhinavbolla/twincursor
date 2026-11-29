@@ -565,6 +565,18 @@ Measuring this is easy to get wrong, so these are worth knowing before you compa
   so rates go through tbf. A `docker compose exec` also takes long enough to blur a sub-second
   stall, so timing runs inside the containers.
 - **One lab run isn't a result.** The `lan` p95 has ranged from 46 to 134 ms on the same code.
+- **The encoder's target isn't the network, except when the encoder fills it.** The
+  auto-throttle once read min(target, estimate) as the bandwidth, and a real call on a mostly
+  static screen halved its frame rate for 32 s at a 0.6 Mbps "budget" while the guest saw a
+  5.3–5.9 Mbps estimate and lost nothing. Judging by the estimate alone was wrong the other
+  way: in the lab's drop to 1.5 Mbit the target fell to 0.4 Mbps within a second while the
+  estimate still read 1.2, so the sharer stepped too little and the picture stalled for 8–9 s
+  (the SLO is 3 s). The target now counts while the encoder sends at least 85% of it. In
+  interleaved runs (two each, VP8 1080p) `bandwidth-drop`, `sharer-uplink-3mbit`, `wifi-bad`
+  and `hotel` then measured as before: longest stall 1–2 s against 0–1 s, 2 s against 2 s,
+  none, and 8–12 s against 11 s. The lab image builds from the latest commit no longer start
+  a pattern sharer on Linux (`engine::screen::choose` has no Linux path), so these runs patched
+  that in the build context only.
 
 ## Reproduce these numbers
 

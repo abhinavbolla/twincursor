@@ -516,6 +516,11 @@ Lab notes:
 - The synthetic voice thread runs at a real-time FIFO priority (the containers have
   `SYS_NICE`), as it does on macOS. At normal priority, the lab's CPU load delayed its frames by
   up to 70 ms, and the receiver read that as network jitter.
+- The image's cargo target folder is a build cache shared by every lab build, and cargo decides
+  what to rebuild by file times. Sources older than the last build there (a `git archive` of
+  an earlier commit, or a checkout older than another branch's build) are taken as built, and
+  the image keeps the other code. To compare two commits, build each from a fresh export whose
+  files are touched first, and check a string from the change is in the image's `tc-spike`.
 - Building tc-spike for Linux needs clang 21+ (libwebrtc's hermetic libc++) and an explicit
   link to GLib/GIO (see the lab's Dockerfile). Linux in Docker has no hardware
 encoder, so the lab uses VP8 (H.264 there is OpenH264 at ~35 fps). Mac hardware H.264 is
@@ -618,16 +623,33 @@ The ladder starts at what the user picked. 2160p steps down to 1440p (2160p 60 �
 1440p 30 → …). Native steps down through 2160p only on a display taller than 2160 lines; on a
 shorter one 2160p would be the same size, so it goes straight to 1440p.
 - **Step down one level** after 3 s of trouble:
-  - the budget (encoder target, capped by the bandwidth estimate) is under 90% of the
-    level's floor. Floors are 0.5 / 1.0 / 1.6 / 3.0 Mbps for 720 / 1080 / 1440 / 2160 at
-    60 fps with H.264 or HEVC, ~2x for VP8, and scale with (fps/60)^0.75. Native is 2.5 Mbps
+  - the budget is short: under 90% of the level's floor (what counts is below). Floors are
+    0.5 / 1.0 / 1.6 / 3.0 Mbps for 720 / 1080 / 1440 / 2160 at 60 fps with H.264 or HEVC, ~2x for VP8, and scale with (fps/60)^0.75. Native is 2.5 Mbps
     on a display shorter than 2160 lines (and so is 2160 there, being the same size); from
     2160 lines up it grows from 3.0 Mbps with (pixels / 4K pixels)^0.8;
   - or the encoder is CPU-limited;
   - or it's bandwidth-limited below half the level's frame rate;
   - or the viewer reports ≥ 5% loss or ≥ 2 freezes a second.
-- **Step up** after 10 s of calm with 1.5x the next level's floor available. That wait
-  doubles (up to 80 s) when it flaps.
+- **The target counts only while the encoder fills it.** The budget is the encoder's target,
+  capped by the estimate and the max bitrate, but whether it is short is judged by the
+  estimate (within the max bitrate) unless the encoder sends at least 85% of its target. A
+  target the encoder doesn't fill says there is little to send, not little bandwidth: in a real
+  call the budget read 0.6 Mbps on a mostly static screen while the guest saw a 5.3–5.9 Mbps
+  estimate, no limit and no loss, and the frame rate was halved for 32 s. Under real
+  congestion the encoder fills its target, which falls first: in the lab's drop to 1.5 Mbit
+  it was 0.4 Mbps a second later while the estimate still read 1.2. How far a step goes, and
+  whether it is severe, follows the budget.
+- **Bandwidth needs someone watching, and an estimate that has ramped up.** The two bandwidth
+  rules (budget and bandwidth-limited frame rate) don't count while nobody else is in the room,
+  nor for the first 10 s after publishing, while the estimate climbs from a few hundred kbit/s
+  (on LiveKit Cloud it reached 2.2 Mbps 8 s in and 5.6 Mbps by 18 s). An estimate that falls
+  under 70% of its peak in those 10 s has really dropped and counts at once, and so does a
+  budget held down by the max bitrate, which no ramp lifts. A CPU limit and viewer distress
+  always count.
+- **Step up** after 10 s of calm with 1.5x the next level's floor in the estimate, within the
+  max bitrate. That wait doubles (up to 80 s) when it flaps. A cap below the estimate (the
+  viewer-downlink cap, or a low `--bitrate-kbps`) doesn't step it up into a level the cap
+  can't carry, which used to flap every 15–25 s.
 - The viewer sends its stats back on `tc.stats`, so the sharer sees its downlink.
 - The sharer captures at the chosen tier. The send loop scales frames to the level's size
   (libyuv) and paces them to its frame rate; libwebrtc reconfigures the encoder by itself. The
@@ -639,13 +661,15 @@ shorter one 2160p would be the same size, so it goes straight to 1440p.
 - **Bitrate cap for the viewer's downlink** (`BitrateCap`). Frame rate and resolution don't
   lower the bitrate on their own: the encoder spends whatever its target allows. So when the
   viewer loses ≥ 5% for 4 s while we send more than it receives, the sharer caps its max
-  bitrate at 75% of the viewer's goodput. It raises the cap 1.5x after 30 calm seconds.
+  bitrate at half the viewer's goodput. It raises the cap 1.25x after 30 calm seconds.
   - The SDK has no public way to change the max bitrate mid-call, so this republishes the
     track: the viewer sees it drop and come back.
   - In the lab, VP8 into a 3 Mbit, 2%-loss downlink decoded 0 fps uncapped, and 18 fps with
     no stall at a 1.5 Mbps cap.
-- The HUD shows "adapted to 1080p 30 fps: <reason>; capped at 1.5 Mbps (viewer downlink)".
-  `share --no-adapt` turns both off.
+- The HUD shows "adapted to 1080p 30 fps (1664x1080): <reason>; capped at 1.5 Mbps (viewer
+  downlink)", rebuilt every second from the current level and size, and gone once back at the
+  top. The sharer logs each step with what it saw: target, estimate, what was sent, the limit,
+  and the viewer's loss and freezes. `share --no-adapt` turns both off.
 
 ## Call health stats
 
