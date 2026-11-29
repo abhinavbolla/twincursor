@@ -92,7 +92,10 @@ it runs. When the app quits or dies, the kernel closes the pipe; a sharer first 
 and releases anything a guest holds, then the process exits (about 150 ms in `bench/engine-e2e.sh`).
 A screen is never shared with no app showing it.
 
-The latency markers `tc-spike` stamps into the top left of the picture are off in `tc-engine`.
+The delay figures are measured in every call without changing the picture: the guest's
+latency ticks travel back in each frame's metadata ([Measuring
+latency](ARCHITECTURE.md#measuring-latency)). The marker `tc-spike` paints into the top left of
+the picture is off in `tc-engine` (`--markers`, hidden, turns it on for checks).
 
 ## Commands (app to engine)
 
@@ -121,12 +124,27 @@ A command that can't be read, or doesn't fit the role, gets an `error` event; th
 | `control_asked` | Sharer: `request` (counts from 1), the guest's `identity`, `name` and `platform` |
 | `control` | `state`: `none`, `asked` or `controlling`; `by`: who (on a guest, this guest); `trusted`: on the sharer, the guests trusted with control right now (`identity`, `name`), always `[]` on a guest. Sent again whenever any of it changes |
 | `voice` | `sending`, `muted`, and the `mic` and `speaker` in use |
-| `stats` | About once a second: `width`, `height`, `fps`, `kbps`, `rtt_ms`, `codec`, and on a guest with a window `shown_pct` (100 is 1:1) |
+| `stats` | About once a second: `width`, `height`, `fps`, `kbps`, `rtt_ms`, `screen_rtt_ms`, `input_rtt_ms`, `codec`, and on a guest with a window `shown_pct` (100 is 1:1). See [Delay figures](#delay-figures) |
 | `revoked` | Sharer: control was taken back, by the hotkey or `revoke_control`, whether or not anyone had it. Sent for every revoke |
 | `error` | `message`: a sentence for a person. The call may go on |
 | `ended` | Last: `reason` is `left`, `disconnected` or `failed` |
 
 Every field is always present, `null` when there is nothing to say.
+
+### Delay figures
+
+The three round trips in `stats`, in milliseconds:
+
+| Field | What | Typical, one Mac |
+|---|---|---|
+| `rtt_ms` | The network alone: this side to the server and back (WebRTC's candidate-pair round trip). Not the picture | 1 ms |
+| `screen_rtt_ms` | The screen: the guest's tick → the sharer's next frame, encoded, sent, decoded and shown on the guest. What "round trip" means everywhere else in these docs | 15–30 ms |
+| `input_rtt_ms` | The input channel: a ping on the data channel pointer moves take, guest → sharer → guest | 1–2 ms |
+
+`screen_rtt_ms` and `input_rtt_ms` are the median of the last 5 s, and `null` when those 5 s had
+no sample (just after joining, or while the sharer sends nothing): never an older value. On the
+sharer they are what the latest guest reported, and `null` once no guest has reported for 3 s. A
+headless guest counts a frame as shown when it is decoded; a window adds its draw time.
 
 ## Consent
 

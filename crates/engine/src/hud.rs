@@ -3,8 +3,8 @@
 
 use font8x8::legacy::BASIC_LEGACY;
 use media::audio::VoiceStatus;
+use media::latency::{Figures, RECENT};
 use media::netstats::{Board, Limit, NetSnapshot, Quality};
-use media::stats::Summary;
 
 /// Glyphs are 8x8; drawn at 2x so they stay readable on Retina and 1440p frames.
 const SCALE: usize = 2;
@@ -79,8 +79,40 @@ fn voice_line(board: &Board, voice: &Voice) -> Option<Line> {
     Some(Line::new(text, color))
 }
 
-/// Text for the HUD. `rtt` is the tick round trip over the last report window.
-pub fn lines(board: &Board, rtt: Option<Summary>, voice: &Voice) -> Vec<Line> {
+/// The delay figures, each over the last `latency::RECENT`: the screen's round trip, and the
+/// input channel's round trip with the one-way delay of the picture. A figure without samples
+/// in that window says so instead of showing an older one.
+fn delay_lines(figures: &Figures) -> [Line; 2] {
+    let secs = RECENT.as_secs();
+    let screen = match figures.screen_rtt {
+        Some(s) => Line::new(
+            format!(
+                "round trip p50 {:.0} ms  p95 {:.0} ms  max {:.0} ms  (last {secs} s)",
+                s.p50, s.p95, s.max
+            ),
+            WHITE,
+        ),
+        None => Line::new(format!("round trip: none in the last {secs} s"), GREY),
+    };
+    let input = figures.input_rtt.map_or("input -".to_owned(), |s| {
+        format!("input round trip {:.0} ms", s.p50)
+    });
+    let one_way = figures.one_way.map_or("one way -".to_owned(), |o| {
+        format!(
+            "one way {:.0} ms (+-{:.0}, clocks {:+.0} ms apart)",
+            o.summary.p50, o.clock.bound_ms, o.clock.offset_ms
+        )
+    });
+    let color = if figures.input_rtt.is_some() || figures.one_way.is_some() {
+        WHITE
+    } else {
+        GREY
+    };
+    [screen, Line::new(format!("     {input}  {one_way}"), color)]
+}
+
+/// Text for the HUD. `figures` are the delay figures over the last `latency::RECENT`.
+pub fn lines(board: &Board, figures: &Figures, voice: &Voice) -> Vec<Line> {
     let mut out = Vec::new();
     let (badge, color) = match board.quality() {
         Some(Quality::Good) => ("GOOD", GREEN),
@@ -106,15 +138,7 @@ pub fn lines(board: &Board, rtt: Option<Summary>, voice: &Voice) -> Vec<Line> {
         ),
         color,
     ));
-    out.push(Line::new(
-        rtt.map_or("round trip: waiting for ticks".to_owned(), |s| {
-            format!(
-                "round trip p50 {:.0} ms  p95 {:.0} ms  max {:.0} ms",
-                s.p50, s.p95, s.max
-            )
-        }),
-        WHITE,
-    ));
+    out.extend(delay_lines(figures));
 
     match board.local.as_ref().and_then(|s| s.recv.as_ref()) {
         Some(r) => {
@@ -348,17 +372,17 @@ mod tests {
             }),
             history: Vec::new(),
         };
-        let l = lines(&board, None, &Voice::default());
+        let l = lines(&board, &Figures::default(), &Voice::default());
         assert!(
             l[0].text.starts_with("FAIR"),
             "2% loss is fair: {}",
             l[0].text
         );
         assert!(l[0].text.contains("you 3 ms / sharer 2 ms  host udp"));
-        assert!(l[2].text.contains("1660x1080 58 fps 2.1 Mbps  loss 2.0%"));
-        assert_eq!(l[2].color, AMBER);
-        assert!(l[4].text.contains("2.3 Mbps of 4.0 Mbps"));
-        assert!(l[5]
+        assert!(l[3].text.contains("1660x1080 58 fps 2.1 Mbps  loss 2.0%"));
+        assert_eq!(l[3].color, AMBER);
+        assert!(l[5].text.contains("2.3 Mbps of 4.0 Mbps"));
+        assert!(l[6]
             .text
             .contains("limit bandwidth  bandwidth est 8.1 Mbps  libvpx"));
         assert!(l.iter().all(|l| l.text.is_ascii()));
@@ -395,7 +419,7 @@ mod tests {
             },
             one_way_ms: Some(48.2),
         };
-        let line = lines(&board, None, &voice).pop().unwrap();
+        let line = lines(&board, &Figures::default(), &voice).pop().unwrap();
         assert_eq!(
             line.text,
             "voice mic -32 dB  sharer -28 dB  buffer 44 ms  made up 0.3%  one-way 48 ms"
@@ -449,8 +473,39 @@ mod tests {
     }
 
     #[test]
+    fn delay_figures_are_current_or_absent() {
+        use media::clock::Offset;
+        use media::latency::OneWay;
+        use media::stats::summarize;
+        let none = delay_lines(&Figures::default());
+        assert_eq!(none[0].text, "round trip: none in the last 5 s");
+        assert_eq!(none[1].text, "     input -  one way -");
+        let figures = Figures {
+            screen_rtt: summarize(&[30.0, 32.0, 41.0]),
+            input_rtt: summarize(&[24.4]),
+            one_way: Some(OneWay {
+                summary: summarize(&[18.2]).unwrap(),
+                clock: Offset {
+                    offset_ms: 1103.4,
+                    bound_ms: 11.6,
+                },
+            }),
+        };
+        let l = delay_lines(&figures);
+        assert_eq!(
+            l[0].text,
+            "round trip p50 32 ms  p95 41 ms  max 41 ms  (last 5 s)"
+        );
+        assert_eq!(
+            l[1].text,
+            "     input round trip 24 ms  one way 18 ms (+-12, clocks +1103 ms apart)"
+        );
+        assert!(l.iter().all(|l| l.text.is_ascii()));
+    }
+
+    #[test]
     fn empty_board_says_waiting() {
-        let l = lines(&Board::default(), None, &Voice::default());
+        let l = lines(&Board::default(), &Figures::default(), &Voice::default());
         assert!(l[0].text.starts_with("...."));
         assert!(l.iter().any(|l| l.text.contains("waiting for sharer")));
     }

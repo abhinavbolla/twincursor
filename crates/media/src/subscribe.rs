@@ -11,7 +11,7 @@ use livekit::webrtc::video_frame::{I420Buffer, VideoBuffer};
 use livekit::webrtc::video_stream::native::NativeVideoStream;
 
 use crate::audio;
-use crate::latency::Recorder;
+use crate::latency::{Recorder, RECENT};
 use crate::link::{self, ControlLink};
 use crate::netstats::{Board, Poller, Side};
 use crate::pattern::{self, fast_scrolling};
@@ -44,7 +44,11 @@ pub struct ViewConfig {
 /// A decoded frame ready to render.
 pub struct DecodedFrame {
     pub i420: I420Buffer,
+    /// The latest tick the sharer had when it sent this frame: from the frame's metadata, or
+    /// from a marker painted into the picture (`share --markers`).
     pub marker: Option<u32>,
+    /// The picture itself carried a latency marker.
+    pub marker_in_picture: bool,
     pub decoded_at: Instant,
     /// Sharer's wall-clock capture time, carried in the RTP packet trailer.
     pub captured_at_us: Option<u64>,
@@ -93,10 +97,12 @@ pub async fn run(
         recorder.clone(),
         config.tick_interval,
     ));
+    // Without --measure-input, a ping twice a second still gives the input figure and the
+    // clock offset that corrects the one-way figure.
     let pingers = if config.measure_input {
         ping::start_probe(room.local_participant(), room.subscribe(), recorder.clone())
     } else {
-        Vec::new()
+        ping::start_light(room.local_participant(), room.subscribe(), recorder.clone())
     };
 
     let started = Instant::now();
@@ -113,7 +119,10 @@ pub async fn run(
             }
             _ = device_timer.tick() => voice.check_devices(),
             _ = stats_timer.tick(), if config.net_stats => {
-                if let Some(snap) = poller.poll(&room).await {
+                if let Some(mut snap) = poller.poll(&room).await {
+                    let figures = recorder.lock().unwrap().figures(Instant::now(), RECENT);
+                    snap.screen_rtt_ms = figures.screen_rtt.map(|s| s.p50);
+                    snap.input_rtt_ms = figures.input_rtt.map(|s| s.p50);
                     // The sharer's auto-throttle needs to know how the video arrives here.
                     let packet = DataPacket {
                         payload: wire::encode_stats(&snap),
@@ -192,10 +201,13 @@ async fn send_ticks(
     every: Duration,
 ) {
     let mut interval = tokio::time::interval(every);
-    let mut id: u32 = 0;
+    // Ids run 1..=MAX_ID (0 means "no id" in frame metadata), from a different start for each
+    // viewer: the sharer answers whichever tick came last, and two viewers counting from 1 at
+    // once would read each other's.
+    let mut id = first_tick_id(crate::capture::wall_clock_us() ^ u64::from(std::process::id()));
     loop {
         interval.tick().await;
-        id = (id + 1) & marker::MAX_ID;
+        id = next_tick_id(id);
         let packet = DataPacket {
             payload: wire::encode_tick(id),
             topic: Some(wire::TICK_TOPIC.into()),
@@ -207,6 +219,21 @@ async fn send_ticks(
             recorder.lock().unwrap().tick_sent(id, sent_at);
         }
     }
+}
+
+/// Somewhere in 1..=MAX_ID, picked from `seed`.
+fn first_tick_id(seed: u64) -> u32 {
+    // splitmix64's finalizer, so nearby seeds land far apart.
+    let mut z = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^= z >> 31;
+    (z % u64::from(marker::MAX_ID)) as u32 + 1
+}
+
+/// The tick id after `id`, never 0.
+fn next_tick_id(id: u32) -> u32 {
+    id % marker::MAX_ID + 1
 }
 
 async fn receive_frames(
@@ -221,21 +248,25 @@ async fn receive_frames(
         let (w, h) = (i420.width() as usize, i420.height() as usize);
         let (stride_y, _, _) = i420.strides();
         let (y, stride) = (i420.data().0, stride_y as usize);
-        let marker = marker::read_luma(y, stride, w, h);
+        let painted = marker::read_luma(y, stride, w, h);
+        let meta_id = frame.frame_metadata.as_ref().and_then(|m| m.frame_id);
+        let marker = meta_id.or(painted);
         if let Some(probe) = &probe {
             if let Some(n) = marker::read_luma_at(y, stride, w, h, marker::FRAME_SLOT_X) {
                 probe.offer(n, y, stride, w, h);
             }
         }
-        if let (Some(snaps), Some(id)) = (&snapshots, marker) {
+        // Snapshots pair the sharer's and viewer's picture by the painted id.
+        if let (Some(snaps), Some(id)) = (&snapshots, painted) {
             if last_marker != Some(id) && snaps.wants(id) {
                 snaps.save("viewer", id, y, stride, w, h);
             }
         }
-        last_marker = marker;
+        last_marker = painted;
         on_frame(DecodedFrame {
             i420,
             marker,
+            marker_in_picture: painted.is_some(),
             decoded_at: Instant::now(),
             captured_at_us: frame.frame_metadata.and_then(|m| m.user_timestamp),
         });
@@ -299,5 +330,21 @@ impl QualityProbe {
         if self.tx.try_send((n, w, h, luma)).is_err() {
             self.busy.store(false, Ordering::Release);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tick_ids_are_never_zero_and_wrap() {
+        assert_eq!(next_tick_id(marker::MAX_ID), 1);
+        assert_eq!(next_tick_id(1), 2);
+        for seed in [0, 1, 2, u64::MAX, 1_764_000_000_000_000] {
+            let id = first_tick_id(seed);
+            assert!((1..=marker::MAX_ID).contains(&id), "{id}");
+        }
+        assert_ne!(first_tick_id(1), first_tick_id(2));
     }
 }

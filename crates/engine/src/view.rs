@@ -16,9 +16,8 @@ use livekit::webrtc::native::yuv_helper;
 use livekit::webrtc::video_frame::VideoBuffer;
 use media::audio::VoiceState;
 use media::capture::wall_clock_us;
-use media::latency::Recorder;
+use media::latency::{Recorder, RECENT};
 use media::netstats::Board;
-use media::stats::{summarize, Summary};
 use media::subscribe::{self, DecodedFrame, ViewConfig};
 use protocol::InputEvent;
 use serde_json::json;
@@ -125,6 +124,7 @@ fn report_to_app(
     events: Events,
     voice: Arc<VoiceState>,
     board: Arc<Mutex<Board>>,
+    recorder: Arc<Mutex<Recorder>>,
     shown_pct: Arc<AtomicU32>,
     done: Arc<AtomicBool>,
 ) -> std::thread::JoinHandle<()> {
@@ -149,6 +149,7 @@ fn report_to_app(
             }
             ticks += 1;
             if ticks.is_multiple_of(4) {
+                let figures = recorder.lock().unwrap().figures(Instant::now(), RECENT);
                 let board = board.lock().unwrap();
                 if let Some(local) = &board.local {
                     if let Some(recv) = &local.recv {
@@ -159,6 +160,8 @@ fn report_to_app(
                             fps: recv.fps,
                             kbps: recv.kbps,
                             rtt_ms: local.rtt_ms,
+                            screen_rtt_ms: figures.screen_rtt.map(|s| s.p50),
+                            input_rtt_ms: figures.input_rtt.map(|s| s.p50),
                             codec: crate::app::codec_name(&recv.codec),
                             shown_pct: (pct > 0).then_some(pct),
                         });
@@ -250,6 +253,7 @@ pub fn run(mut args: ViewOptions) -> Result<(), Error> {
             app.events,
             voice.clone(),
             board.clone(),
+            recorder.clone(),
             shown_pct.clone(),
             reporting.clone(),
         );
@@ -304,8 +308,6 @@ pub fn run(mut args: ViewOptions) -> Result<(), Error> {
         recorder: recorder.clone(),
         board: board.clone(),
         hud: args.config.net_stats,
-        recent_rtt: None,
-        rtt_mark: 0,
         voice,
         voice_one_way: None,
         window: None,
@@ -357,10 +359,6 @@ struct App {
     board: Arc<Mutex<Board>>,
     /// HUD visibility, toggled with the S key.
     hud: bool,
-    /// Tick round trip over the last report window, shown in the HUD.
-    recent_rtt: Option<Summary>,
-    /// Index into the recorder's RTT samples where the current report window starts.
-    rtt_mark: usize,
     /// Mute, and what is known about both voices.
     voice: Arc<VoiceState>,
     /// The sharer's voice, mic to speakers, over the last report window, when it's measured.
@@ -648,20 +646,28 @@ impl App {
                 status: self.voice.status(),
                 one_way_ms: self.voice_one_way,
             };
-            let mut lines = hud::lines(&self.board.lock().unwrap(), self.recent_rtt, &voice);
+            let figures = self
+                .recorder
+                .lock()
+                .unwrap()
+                .figures(Instant::now(), RECENT);
+            let mut lines = hud::lines(&self.board.lock().unwrap(), &figures, &voice);
             lines.push(hud::shown_line(frame_size, (rect.w, rect.h)));
             hud::draw(&mut buffer, w as usize, h as usize, &lines);
         }
         buffer.present().expect("present");
 
         let presented_at = Instant::now();
-        self.recorder.lock().unwrap().frame_presented(
+        let mut recorder = self.recorder.lock().unwrap();
+        recorder.frame_presented(
             frame.marker,
             frame.decoded_at,
             presented_at,
             frame.captured_at_us,
             wall_clock_us(),
         );
+        recorder.pixel_markers += u64::from(frame.marker_in_picture);
+        drop(recorder);
         self.frames_since_report += 1;
         if self.last_report.elapsed() >= REPORT_EVERY {
             self.report();
@@ -747,41 +753,40 @@ impl App {
             status: self.voice.status(),
             one_way_ms: None,
         };
-        self.recent_rtt = log_report(
-            &self.recorder,
-            &self.board,
-            &mut voice,
-            &mut self.rtt_mark,
-            fps,
-        );
+        log_report(&self.recorder, &self.board, &mut voice, fps);
         self.voice_one_way = voice.one_way_ms;
         self.last_report = Instant::now();
         self.frames_since_report = 0;
     }
 }
 
-/// Logs the latency, quality and network summary for the last window. Returns the round trip
-/// over that window, which the HUD shows, and fills in the voice's measured one-way delay.
-fn log_report(
-    recorder: &Mutex<Recorder>,
-    board: &Mutex<Board>,
-    voice: &mut hud::Voice,
-    rtt_mark: &mut usize,
-    fps: f64,
-) -> Option<Summary> {
+/// Logs the latency, quality and network summary for the last window, and fills in the
+/// voice's measured one-way delay. Every "last 10 s" figure covers exactly that window and is
+/// "n/a" without samples in it.
+fn log_report(recorder: &Mutex<Recorder>, board: &Mutex<Board>, voice: &mut hud::Voice, fps: f64) {
     let (recent, report) = {
         let recorder = recorder.lock().unwrap();
-        let samples = &recorder.rtt_presented;
-        let recent = summarize(&samples[(*rtt_mark).min(samples.len())..]);
-        *rtt_mark = samples.len();
-        (recent, recorder.report())
+        (
+            recorder.figures(Instant::now(), REPORT_EVERY),
+            recorder.report(),
+        )
     };
-    let fmt = |s: Option<Summary>| s.map_or("n/a".to_owned(), |s| s.to_string());
+    let fmt = |s: Option<media::stats::Summary>| s.map_or("n/a".to_owned(), |s| s.to_string());
+    let one_way = recent
+        .one_way
+        .map_or("n/a (the clocks haven't been compared)".to_owned(), |o| {
+            format!(
+                "{} (sharer's clock {:+.1} ms from ours, ±{:.1} ms)",
+                o.summary, o.clock.offset_ms, o.clock.bound_ms
+            )
+        });
     tracing::info!(
-        "{fps:.1} fps | RTT (tick→presented) last 10 s {} | run {} | one-way (capture→presented) {}",
-        fmt(recent),
+        "{fps:.1} fps | RTT (tick→presented) last 10 s {} | run {} | one-way (capture→presented) last 10 s {one_way} | input RTT last 10 s {} | markers in the picture {} of {} frames",
+        fmt(recent.screen_rtt),
         fmt(report.rtt_presented),
-        fmt(report.one_way_presented),
+        fmt(recent.input_rtt),
+        report.pixel_markers,
+        report.frames,
     );
     if let (Some(ssim), Some(psnr)) = (report.ssim, report.psnr_db) {
         let fast = report.ssim_fast_scroll.map_or("n/a".to_owned(), |f| {
@@ -799,7 +804,7 @@ fn log_report(
     }
     for stream in &report.input {
         tracing::info!(
-            "  input {}: RTT {} | one-way {} | lost {}/{} | out of order {}",
+            "  input {} (run): RTT {} | one-way, shared clock only {} | lost {}/{} | out of order {}",
             stream.stream,
             fmt(stream.rtt),
             fmt(stream.one_way),
@@ -811,7 +816,7 @@ fn log_report(
     voice.one_way_ms = report.audio.as_ref().and_then(|a| a.one_way).map(|s| s.p50);
     if let Some(audio) = &report.audio {
         tracing::info!(
-            "  audio: RTT {} | one-way {} | A/V {} | heard {} rejected {}",
+            "  audio (run): RTT {} | one-way {} | A/V {} | heard {} rejected {}",
             fmt(audio.rtt),
             fmt(audio.one_way),
             fmt(audio.av_offset),
@@ -819,10 +824,10 @@ fn log_report(
             audio.bursts_rejected,
         );
     }
-    for line in hud::lines(&board.lock().unwrap(), recent, voice) {
+    let now = recorder.lock().unwrap().figures(Instant::now(), RECENT);
+    for line in hud::lines(&board.lock().unwrap(), &now, voice) {
         tracing::info!("  {}", line.text);
     }
-    recent
 }
 
 /// Viewer without a window: frames count as presented when decoded.
@@ -842,13 +847,15 @@ fn run_headless(mut args: ViewOptions) -> Result<(), Error> {
             if sizes.lock().unwrap().saw(size) {
                 tracing::info!("receiving {}x{}", size.0, size.1);
             }
-            recorder.lock().unwrap().frame_presented(
+            let mut recorder = recorder.lock().unwrap();
+            recorder.frame_presented(
                 frame.marker,
                 frame.decoded_at,
                 frame.decoded_at,
                 frame.captured_at_us,
                 wall_clock_us(),
             );
+            recorder.pixel_markers += u64::from(frame.marker_in_picture);
         }
     };
     let script = args
@@ -907,6 +914,7 @@ fn run_headless(mut args: ViewOptions) -> Result<(), Error> {
             app.events,
             args.voice.clone(),
             board.clone(),
+            recorder.clone(),
             Arc::new(AtomicU32::new(0)),
             reporting.clone(),
         );
@@ -933,7 +941,7 @@ fn run_headless(mut args: ViewOptions) -> Result<(), Error> {
             tokio::spawn(async move {
                 let mut interval = tokio::time::interval(REPORT_EVERY);
                 interval.tick().await;
-                let (mut rtt_mark, mut frames) = (0, 0);
+                let mut frames = 0;
                 loop {
                     interval.tick().await;
                     let total = recorder.lock().unwrap().frames;
@@ -943,7 +951,7 @@ fn run_headless(mut args: ViewOptions) -> Result<(), Error> {
                         status: voice.status(),
                         one_way_ms: None,
                     };
-                    log_report(&recorder, &board, &mut voice, &mut rtt_mark, fps);
+                    log_report(&recorder, &board, &mut voice, fps);
                 }
             })
         };

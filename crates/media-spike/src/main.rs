@@ -201,7 +201,8 @@ struct ShareArgs {
     /// Publish as a regular video source instead of a screencast.
     #[arg(long)]
     no_screencast: bool,
-    /// Don't stamp latency markers into frames.
+    /// Don't paint the latency marker into the picture. The round trip is still measured: the
+    /// tick also travels in each frame's metadata.
     #[arg(long)]
     no_markers: bool,
     /// Don't poll network stats or send them to the viewer (also turns off --adapt).

@@ -18,12 +18,16 @@ use tokio::task::JoinHandle;
 use tokio::time::MissedTickBehavior;
 
 use crate::capture::wall_clock_us;
+use crate::clock::ClockOffset;
 use crate::latency::Recorder;
-use crate::stats::{summarize, Summary};
+use crate::stats::{summarize, Recent, Summary};
 use crate::wire::{self, Ping};
 
 /// Each stream pings this often.
 pub const PING_EVERY: Duration = Duration::from_millis(100);
+/// How often a viewer that isn't measuring input pings anyway, for the input figure and the
+/// clock offset. 64 bytes each way, twice a second.
+pub const LIGHT_PING_EVERY: Duration = Duration::from_millis(500);
 /// How long a sent ping is kept waiting for its echo before it counts as lost.
 const PING_TTL_SECS: f64 = 5.0;
 
@@ -72,10 +76,19 @@ impl std::fmt::Display for Stream {
     }
 }
 
+/// The stream the input figure comes from: the lossy channel, answered from its own task, as
+/// pointer moves travel (`crates/control`).
+pub const INPUT: Stream = Stream {
+    reliable: false,
+    route: Route::Task,
+};
+
 /// Viewer-side bookkeeping for all streams.
 #[derive(Debug, Default)]
 pub struct PingLog {
     streams: HashMap<Stream, StreamLog>,
+    /// The sharer's clock against ours, from every echo.
+    pub clock: ClockOffset,
 }
 
 #[derive(Debug, Default)]
@@ -85,6 +98,8 @@ struct StreamLog {
     last_id: u32,
     out_of_order: u64,
     rtt: Vec<f64>,
+    /// `rtt`, timed, for figures over a window.
+    recent: Recent,
     one_way: Vec<f64>,
     send_await: Vec<f64>,
     echo_await: Vec<f64>,
@@ -121,7 +136,8 @@ impl PingLog {
         log.send_await.push(awaited.as_secs_f64() * 1000.0);
     }
 
-    pub fn echoed(&mut self, ping: Ping, at: Instant) {
+    /// Records an echo that arrived at `at`, which is `back_us` on the viewer's wall clock.
+    pub fn echoed(&mut self, ping: Ping, at: Instant, back_us: u64) {
         let log = self.streams.entry(ping.stream).or_default();
         let Some(sent) = log.pending.remove(&ping.id) else {
             return;
@@ -130,8 +146,11 @@ impl PingLog {
             log.out_of_order += 1;
         }
         log.last_id = log.last_id.max(ping.id);
-        log.rtt
-            .push(at.saturating_duration_since(sent).as_secs_f64() * 1000.0);
+        let rtt = at.saturating_duration_since(sent).as_secs_f64() * 1000.0;
+        log.rtt.push(rtt);
+        log.recent.push(at, rtt);
+        self.clock
+            .echo(ping.sent_at_us, ping.arrived_at_us, back_us, at);
         if ping.arrived_at_us >= ping.sent_at_us {
             log.one_way
                 .push((ping.arrived_at_us - ping.sent_at_us) as f64 / 1000.0);
@@ -140,6 +159,11 @@ impl PingLog {
         if ping.echo_await_us > 0 {
             log.echo_await.push(f64::from(ping.echo_await_us) / 1000.0);
         }
+    }
+
+    /// The round trip of `stream`'s pings that came back in the `window` before `now`.
+    pub fn recent_rtt(&self, stream: Stream, now: Instant, window: Duration) -> Option<Summary> {
+        self.streams.get(&stream)?.recent.summary(now, window, 0.0)
     }
 
     /// Per-stream results, in `STREAMS` order. Empty when nothing was measured.
@@ -178,9 +202,29 @@ pub fn start_probe(
             stream,
             recorder.clone(),
             offset,
+            PING_EVERY,
         )));
     }
     tasks
+}
+
+/// Viewer: pings [`INPUT`] every [`LIGHT_PING_EVERY`] and records the echoes, for the input
+/// figure and the clock offset, until the tasks are aborted. Instead of [`start_probe`].
+pub fn start_light(
+    participant: LocalParticipant,
+    events: UnboundedReceiver<RoomEvent>,
+    recorder: Arc<Mutex<Recorder>>,
+) -> Vec<JoinHandle<()>> {
+    vec![
+        tokio::spawn(receive_echoes(events, recorder.clone())),
+        tokio::spawn(send_pings(
+            participant,
+            INPUT,
+            recorder,
+            Duration::ZERO,
+            LIGHT_PING_EVERY,
+        )),
+    ]
 }
 
 async fn send_pings(
@@ -188,9 +232,10 @@ async fn send_pings(
     stream: Stream,
     recorder: Arc<Mutex<Recorder>>,
     offset: Duration,
+    every: Duration,
 ) {
     tokio::time::sleep(offset).await;
-    let mut interval = tokio::time::interval(PING_EVERY);
+    let mut interval = tokio::time::interval(every);
     interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut id: u32 = 0;
     loop {
@@ -228,7 +273,8 @@ async fn receive_echoes(mut events: UnboundedReceiver<RoomEvent>, recorder: Arc<
         if let RoomEvent::DataReceived { payload, topic, .. } = event {
             if topic.as_deref() == Some(wire::PONG_TOPIC) {
                 if let Some(ping) = wire::decode_ping(&payload) {
-                    recorder.lock().unwrap().input.echoed(ping, at);
+                    let back_us = wall_clock_us();
+                    recorder.lock().unwrap().input.echoed(ping, at, back_us);
                 }
             }
         }
@@ -311,8 +357,16 @@ mod tests {
         log.sent(RELIABLE, 1, t0);
         log.sent(LOSSY, 1, t0);
         log.send_returned(RELIABLE, Duration::from_micros(500));
-        log.echoed(echo(1, RELIABLE, 0), t0 + Duration::from_millis(20));
-        log.echoed(echo(1, LOSSY, 2000), t0 + Duration::from_millis(10));
+        log.echoed(
+            echo(1, RELIABLE, 0),
+            t0 + Duration::from_millis(20),
+            1_010_000,
+        );
+        log.echoed(
+            echo(1, LOSSY, 2000),
+            t0 + Duration::from_millis(10),
+            1_010_000,
+        );
 
         let report = log.report();
         assert_eq!(report[0].stream, "reliable/task");
@@ -332,7 +386,7 @@ mod tests {
         log.sent(LOSSY, 1, t0);
         let mut skewed = echo(1, LOSSY, 0);
         skewed.arrived_at_us = skewed.sent_at_us - 1;
-        log.echoed(skewed, t0 + Duration::from_millis(5));
+        log.echoed(skewed, t0 + Duration::from_millis(5), 1_010_000);
         let report = log.report();
         assert_eq!(report[0].one_way, None);
         assert_eq!(report[0].received, 1);
@@ -344,7 +398,7 @@ mod tests {
         let mut log = PingLog::default();
         log.sent(LOSSY, 1, t0);
         log.sent(LOSSY, 2, t0);
-        log.echoed(echo(2, LOSSY, 0), t0 + Duration::from_millis(5));
+        log.echoed(echo(2, LOSSY, 0), t0 + Duration::from_millis(5), 1_010_000);
         let report = log.report();
         assert_eq!((report[0].sent, report[0].received), (2, 1));
     }
@@ -357,10 +411,10 @@ mod tests {
             log.sent(LOSSY, id, t0);
         }
         let later = t0 + Duration::from_millis(5);
-        log.echoed(echo(1, LOSSY, 0), later);
-        log.echoed(echo(3, LOSSY, 0), later);
-        log.echoed(echo(2, LOSSY, 0), later);
-        log.echoed(echo(2, LOSSY, 0), later);
+        log.echoed(echo(1, LOSSY, 0), later, 1_010_000);
+        log.echoed(echo(3, LOSSY, 0), later, 1_010_000);
+        log.echoed(echo(2, LOSSY, 0), later, 1_010_000);
+        log.echoed(echo(2, LOSSY, 0), later, 1_010_000);
         let report = log.report();
         assert_eq!((report[0].received, report[0].out_of_order), (3, 1));
     }
@@ -371,7 +425,7 @@ mod tests {
         let mut log = PingLog::default();
         log.sent(LOSSY, 1, t0);
         log.sent(LOSSY, 2, t0 + Duration::from_secs(10));
-        log.echoed(echo(1, LOSSY, 0), t0 + Duration::from_secs(11));
+        log.echoed(echo(1, LOSSY, 0), t0 + Duration::from_secs(11), 1_010_000);
         assert_eq!(log.report()[0].received, 0);
     }
 

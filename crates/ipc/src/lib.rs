@@ -121,8 +121,18 @@ pub enum Event {
         height: u32,
         fps: f64,
         kbps: f64,
-        /// Network round trip to the server and back, in milliseconds.
+        /// Network round trip to the server and back, in milliseconds: the link only, not the
+        /// picture.
         rtt_ms: Option<f64>,
+        /// The screen's round trip, p50 over the last 5 s, in milliseconds: the guest's tick →
+        /// the sharer's next frame → shown on the guest (decoded, without a window). On the
+        /// sharer, the latest guest's report. `null` when the last 5 s had no sample.
+        #[serde(default)]
+        screen_rtt_ms: Option<f64>,
+        /// The input channel's round trip over the same window: a ping on the channel pointer
+        /// moves take, guest → sharer → guest. Same rules as `screen_rtt_ms`.
+        #[serde(default)]
+        input_rtt_ms: Option<f64>,
         /// The codec negotiated, such as `h264` or `h265`.
         codec: Option<String>,
         /// Guest with a window: how the picture is drawn, in percent of its size (100 is 1:1).

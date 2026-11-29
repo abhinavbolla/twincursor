@@ -162,6 +162,13 @@ pub struct NetSnapshot {
     pub audio_send_db: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub audio_recv: Option<AudioRecvStats>,
+    /// Viewer only: the screen's round trip over the last `latency::RECENT` (p50), so the
+    /// sharer can show it too.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub screen_rtt_ms: Option<f64>,
+    /// Viewer only: the input channel's round trip over the same window (p50).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_rtt_ms: Option<f64>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -468,6 +475,8 @@ pub fn snapshot(prev: &Counters, cur: &Counters, secs: f64) -> NetSnapshot {
             .audio_in
             .as_ref()
             .map(|c| audio_recv(prev.audio_in.as_ref(), c, secs)),
+        screen_rtt_ms: None,
+        input_rtt_ms: None,
     }
 }
 

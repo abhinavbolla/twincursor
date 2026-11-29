@@ -440,7 +440,9 @@ struct ShareArgs {
     exclude_app_pid: Option<u32>,
     #[arg(long, value_enum, default_value = "screen", hide = true)]
     capture: CaptureSource,
-    /// Stamp the latency markers into the top left of the picture (for measuring only).
+    /// Also paint the latency marker into the top left of the picture (for checks that need it
+    /// in the pixels). Without it the screen's round trip is still measured: the tick travels
+    /// in each frame's metadata.
     #[arg(long, hide = true)]
     markers: bool,
     /// No label and no hotkeys, for machines without a display. Only with --inject log or
@@ -917,6 +919,7 @@ async fn report(events: Events, voice: Arc<VoiceState>, stats: Arc<ShareStats>) 
             continue;
         }
         let event = {
+            let (screen_rtt_ms, input_rtt_ms) = stats.viewer_rtts(std::time::Instant::now());
             let net = stats.net.lock().unwrap();
             net.as_ref().and_then(|net| {
                 let send = net.send.as_ref()?;
@@ -926,6 +929,8 @@ async fn report(events: Events, voice: Arc<VoiceState>, stats: Arc<ShareStats>) 
                     fps: send.fps,
                     kbps: send.kbps,
                     rtt_ms: net.rtt_ms,
+                    screen_rtt_ms,
+                    input_rtt_ms,
                     codec: app::codec_name(&send.codec),
                     shown_pct: None,
                 })
